@@ -1,8 +1,9 @@
 import * as THREE from 'three';
 import { Viewer } from './viewer.js';
 import { loadModelFile, flatten, prepareGeometry, geometryStats, ACCEPT, UNIT_SCALE } from './loaders.js';
-import { OPS, GROUPS, opDefaults } from './ops.js';
-import { DEFAULT_TOOLS, TOOL_TYPES, MATERIALS, calcFeeds, clampFeeds, toolLabel } from './tools.js';
+import { OPS, GROUPS, opDefaults, HELP } from './ops.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { DEFAULT_TOOLS, TOOL_TYPES, MATERIALS, RIGIDITY, calcFeeds, clampFeeds, toolLabel } from './tools.js';
 import { POSTS, postProcess, estimateTime, bounds as moveBounds } from './post.js';
 import { StockSim, Timeline } from './sim.js';
 import { aiStatus, askAI, streamAI, machinePrompt, machineDescribePrompt, planPrompt, chatPrompt, fixPrompt } from './ai.js';
@@ -23,7 +24,11 @@ document.querySelectorAll('button').forEach(b => { b.innerHTML = b.innerHTML.rep
 const DEFAULT_LIMITS = { maxFeedXY: 5000, maxFeedZ: 1500, rapid: 5000, minRPM: 8000, maxRPM: 24000, maxDOC: 3, maxDOCxD: 1, maxWOC: 6, maxSlotDepth: 1.5, maxSlotDepthxD: 0.5, maxToolDiameter: 12.7, controller: 'grbl' };
 const state = {
   provider: 'claude',
-  machine: { name: 'Generic CNC router', units: 'mm', upAxis: 'Z', envelope: { min: [0, 0, 0], max: [800, 800, 100] }, tableZ: 0, placement: [50, 50], showModel: true, limits: { ...DEFAULT_LIMITS }, ai: null, modelName: null },
+  machine: { name: 'Generic CNC router', units: 'mm', upAxis: 'Z', envelope: { min: [0, 0, 0], max: [800, 800, 100] }, tableZ: 0, placement: [50, 50], showModel: true, limits: { ...DEFAULT_LIMITS }, ai: null, modelName: null,
+    rigidity: 'hobby', accel: { x: 500, y: 500, z: 200 }, junction: 0.01, timeFactor: 1 },
+  settings: { trimAir: true, safeMode: false, autoFix: true, fixtureClearance: 3, toolChange: 'pause', probe: { x: 0, y: 0, plate: 15, feed: 100, depth: 30 } },
+  cutLog: {},
+  fixtures: [],
   part: null,
   stock: { mode: 'offset', side: 2, top: 1, bottom: 0, fixed: [100, 100, 25], wcs: 'top-front-left' },
   material: 'Aluminum 6061',
@@ -43,30 +48,38 @@ let machineStats = null; // bbox stats in display frame
 const viewer = new Viewer($('#viewport'));
 const markers = new THREE.Group(); viewer.setupGroup.add(markers);
 
-// ------------------------------------------------------------------ worker
-let worker, reqId = 0; const pending = new Map();
-function startWorker() {
-  worker = new Worker('/js/cam/worker.js', { type: 'module' });
-  worker.onmessage = e => { const p = pending.get(e.data.id); if (!p) return; pending.delete(e.data.id); e.data.ok ? p.resolve(e.data) : p.reject(new Error(e.data.error)); };
+// ------------------------------------------------------------------ worker pool
+// Several toolpath workers run in parallel; worker 0 also keeps the "remaining stock" map.
+const POOL_SIZE = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 4) - 1));
+const pool = []; let reqId = 0; const pending = new Map();
+function makeWorker(i) {
+  const w = new Worker('/js/cam/worker.js', { type: 'module' });
+  w.onmessage = e => { const p = pending.get(e.data.id); if (!p) return; pending.delete(e.data.id); pool[i].busy--; e.data.ok ? p.resolve(e.data) : p.reject(new Error(e.data.error)); };
+  pool[i] = { w, version: -1, busy: 0 };
 }
-startWorker();
-// Stop whatever toolpath is being computed right now (used by Cancel).
+for (let i = 0; i < POOL_SIZE; i++) makeWorker(i);
+// Stop whatever toolpaths are being computed right now (used by Cancel).
 function cancelWork() {
-  worker.terminate();
+  for (const p of pool) p.w.terminate();
   for (const p of pending.values()) p.reject(Object.assign(new Error('Cancelled'), { cancelled: true }));
   pending.clear();
-  startWorker();
-  workerVersion = -1;
+  for (let i = 0; i < POOL_SIZE; i++) makeWorker(i);
 }
-const work = (cmd, data, transfer) => new Promise((resolve, reject) => { const id = ++reqId; pending.set(id, { resolve, reject }); worker.postMessage({ id, cmd, ...data }, transfer || []); });
-let modelVersion = 0, workerVersion = -1;
-async function ensureWorkerModel() {
+const workOn = (wi, cmd, data, transfer) => new Promise((resolve, reject) => {
+  const id = ++reqId; pending.set(id, { resolve, reject }); pool[wi].busy++;
+  pool[wi].w.postMessage({ id, cmd, ...data }, transfer || []);
+});
+const work = (cmd, data, transfer) => workOn(0, cmd, data, transfer);
+const pickWorker = () => { let b = 0; pool.forEach((p, i) => { if (p.busy < pool[b].busy) b = i; }); return b; };
+let modelVersion = 0;
+async function ensureModel(wi) {
   if (!state.part) throw new Error('Import a part first');
-  if (workerVersion === modelVersion) return;
+  if (pool[wi].version === modelVersion) return;
   const tris = new Float32Array(state.part.geometry.attributes.position.array);
-  await work('setModel', { tris, bounds: state.part.bounds }, [tris.buffer]);
-  workerVersion = modelVersion;
+  await workOn(wi, 'setModel', { tris, bounds: state.part.bounds }, [tris.buffer]);
+  pool[wi].version = modelVersion;
 }
+const ensureWorkerModel = () => ensureModel(0);
 
 // ------------------------------------------------------------------ helpers
 function toast(msg, kind = '') {
@@ -102,6 +115,10 @@ function wcsPoint() {
   const s = stockBox(); if (!s) return [0, 0, 0];
   switch (state.stock.wcs) {
     case 'top-center': return [(s.xmin + s.xmax) / 2, (s.ymin + s.ymax) / 2, s.zmax];
+    case 'top-front-right': return [s.xmax, s.ymin, s.zmax];
+    case 'top-back-left': return [s.xmin, s.ymax, s.zmax];
+    case 'top-back-right': return [s.xmax, s.ymax, s.zmax];
+    case 'bottom-center': return [(s.xmin + s.xmax) / 2, (s.ymin + s.ymax) / 2, s.zmin];
     case 'bottom-front-left': return [s.xmin, s.ymin, s.zmin];
     case 'part origin': return [0, 0, 0];
     default: return [s.xmin, s.ymin, s.zmax];
@@ -116,18 +133,18 @@ function machineOffset() {
 // ------------------------------------------------------------------ persistence + projects
 // Global (shared by every project): machine, tools, AI choice, post, view, theme.
 // Per project: part, stock, material, operations, chat. Each project keeps its part file in IndexedDB.
-const GLOBAL_KEYS = ['provider', 'machine', 'tools', 'post', 'view', 'models', 'theme'];
-const PER_PROJECT = ['part', 'stock', 'material', 'ops', 'selected', 'chat', 'summary', 'lastPlan'];
+const GLOBAL_KEYS = ['provider', 'machine', 'tools', 'post', 'view', 'models', 'theme', 'settings', 'cutLog'];
+const PER_PROJECT = ['part', 'stock', 'material', 'ops', 'selected', 'chat', 'summary', 'lastPlan', 'fixtures'];
 const DEFAULT_STOCK = () => ({ mode: 'offset', side: 2, top: 1, bottom: 0, fixed: [100, 100, 25], wcs: 'top-front-left' });
 const projects = { list: [], active: null };
 const runtime = new Map();            // live state of projects opened this session → instant switching
 const partKey = id => `part:${id}`;
 const activeProject = () => projects.list.find(p => p.id === projects.active);
-const freshProject = () => ({ part: null, stock: DEFAULT_STOCK(), material: state.material || 'Aluminum 6061', ops: [], selected: 'setup', chat: [], summary: null, lastPlan: null });
+const freshProject = () => ({ part: null, stock: DEFAULT_STOCK(), material: state.material || 'Aluminum 6061', ops: [], selected: 'setup', chat: [], summary: null, lastPlan: null, fixtures: [] });
 
 function serializeProject() {
   return {
-    stock: state.stock, material: state.material, chat: state.chat.slice(-60),
+    stock: state.stock, material: state.material, chat: state.chat.slice(-60), fixtures: state.fixtures,
     ops: state.ops.map(op => ({ id: op.id, type: op.type, name: op.name, toolId: op.toolId, params: op.params, feeds: op.feeds, visible: op.visible, reason: op.reason })),
     part: state.part ? { name: state.part.name, units: state.part.units, upAxis: state.part.upAxis, rotation: state.part.rotation } : null,
   };
@@ -145,7 +162,8 @@ async function restore() {
   try {
     const old = JSON.parse(localStorage.getItem('aicam.v1') || 'null');   // single-project format from earlier versions
     const g = JSON.parse(localStorage.getItem('datum.global') || 'null') || old;
-    if (g) for (const k of GLOBAL_KEYS) if (g[k] !== undefined) state[k] = k === 'machine' ? { ...state.machine, ...g[k], limits: { ...DEFAULT_LIMITS, ...g[k].limits } } : k === 'models' ? { ...state.models, ...g[k] } : g[k];
+    if (g) for (const k of GLOBAL_KEYS) if (g[k] !== undefined) state[k] = k === 'machine' ? { ...state.machine, ...g[k], limits: { ...DEFAULT_LIMITS, ...g[k].limits }, accel: { ...state.machine.accel, ...(g[k].accel || {}) } }
+      : (k === 'models' || k === 'settings') ? { ...state[k], ...g[k], ...(k === 'settings' ? { probe: { ...state.settings.probe, ...(g[k].probe || {}) } } : {}) } : g[k];
     const mf = await store.get('machineFile');
     if (mf) await loadMachineFile(new File([mf.blob], mf.name), { keepSettings: true, silent: true });
     let p = JSON.parse(localStorage.getItem('datum.projects') || 'null');
@@ -189,6 +207,7 @@ async function switchProject(id) {
       state.stock = { ...DEFAULT_STOCK(), ...(saved.stock || {}) };
       if (saved.material) state.material = saved.material;
       state.chat = saved.chat || [];
+      state.fixtures = saved.fixtures || [];
       state.ops = (saved.ops || []).map(op => ({ ...op, moves: null, status: 'pending', warnings: [] }));
       if (saved.part) {
         const pf = await store.get(partKey(id));
@@ -284,12 +303,16 @@ function confirmDialog(title, text, okLabel = 'OK') {
 // Ribbon: workspace button + tabs (SolidCraft/Fusion style). Each tab lists its button groups.
 const RIBBON_TABS = {
   Milling: [
-    { label: 'Setup', items: [{ icon: 'machine', text: 'Machine', act: () => openMachineDialog() }, { icon: 'part', text: 'Part', act: () => importPart() }, { icon: 'setup', text: 'Stock', act: () => select('setup') }] },
+    { label: 'Setup', items: [{ icon: 'machine', text: 'Machine', act: () => openMachineDialog() }, { icon: 'part', text: 'Part', act: () => importPart() }, { icon: 'setup', text: 'Stock', act: () => select('setup') }, { icon: 'ruler', text: 'Thickness', act: () => openThicknessDialog() }, { icon: 'pick', text: 'Zero', act: () => openZeroWizard() }, { icon: 'clamp', text: 'Clamps', act: () => addFixture() }] },
     { label: '2D', ops: ['face', 'adaptive2d', 'pocket2d', 'contour2d'], more: '2D' },
     { label: 'Drilling', ops: ['drill', 'bore', 'thread'], more: 'Drilling' },
     { label: '3D', ops: ['adaptive', 'steepShallow', 'parallel', 'scallop', 'contour'], more: '3D' },
     { label: 'AI', items: [{ icon: 'ai', text: 'AI Toolpaths', ai: true, act: () => openPlanDialog() }, { icon: 'chat', text: 'Assistant', ai: true, act: () => toggleChat() }] },
     { label: 'Actions', items: [{ icon: 'generate', text: 'Generate', act: () => generateAll() }, { icon: 'simulate', text: 'Simulate All', act: () => startSim() }, { icon: 'post', text: 'Post', act: () => openPostDialog() }] },
+  ],
+  Jobs: [
+    { label: 'Setup', items: [{ icon: 'flip', text: 'Flip job', act: () => openFlipJob() }, { icon: 'nest', text: 'Nest', act: () => openNesting() }, { icon: 'clamp', text: 'Clamp / keep-out', act: () => addFixture() }] },
+    { label: 'Drawings', items: [{ icon: 'upload', text: 'Import SVG/DXF', act: () => pickFile('.svg,.dxf', f => openImport2D(f)) }, { icon: 'engrave', text: 'Inlay wizard', act: () => openInlayWizard() }, { icon: 'engrave', text: 'V-Carve', act: () => addOp('vcarve') }] },
   ],
   AI: [
     { label: 'Plan', items: [{ icon: 'ai', text: 'AI Toolpaths', ai: true, act: () => openPlanDialog() }, { icon: 'chat', text: 'Assistant', ai: true, act: () => toggleChat() }] },
@@ -298,7 +321,8 @@ const RIBBON_TABS = {
   Manage: [
     { label: 'Library', items: [{ icon: 'tools', text: 'Tools', act: () => openToolDialog() }, { icon: 'machine', text: 'Machine', act: () => openMachineDialog() }] },
     { label: 'Output', items: [{ icon: 'simulate', text: 'Simulate All', act: () => startSim() }, { icon: 'post', text: 'Post', act: () => openPostDialog() }] },
-    { label: 'Project', items: [{ icon: 'save', text: 'Save file', act: () => $('#btnSaveProject').click() }, { icon: 'folder', text: 'Open file', act: () => $('#btnOpenProject').click() }] },
+    { label: 'Project', items: [{ icon: 'save', text: 'Save file', act: () => $('#btnSaveProject').click() }, { icon: 'folder', text: 'Open file', act: () => $('#btnOpenProject').click() }, { icon: 'download', text: 'Export all', act: () => exportAllProjects() }] },
+    { label: 'App', items: [{ icon: 'gear', text: 'Settings', act: () => openSettings() }, { icon: 'chat', text: 'Shortcuts', act: () => showShortcuts() }] },
   ],
 };
 let ribbonTab = 'Milling';
@@ -349,15 +373,26 @@ function opMenu(anchor, group) {
 }
 function closeMenus() { document.querySelectorAll('.menu').forEach(m => m.remove()); }
 
+// Feeds & speeds: material + machine stiffness + "safe first cut" + what the user reported from real cuts.
+const cutKey = (tool, material = state.material) => `${tool.type}|${(+tool.diameter).toFixed(2)}|${material}`;
+function feedsFor(type, tool) {
+  return calcFeeds(type, tool, state.material, state.machine.limits, { rigidity: state.machine.rigidity, safe: state.settings.safeMode, log: state.cutLog[cutKey(tool)] });
+}
+
 // ------------------------------------------------------------------ operations timeline (bottom bar)
 function renderTimeline() {
   const el = $('#timeline'); if (!el) return;
   el.innerHTML = state.ops.map((o, i) => `<div class="tl-chip ${state.selected === o.id ? 'sel' : ''} ${failed(o) ? 'err' : ''} ${o.visible === false ? 'off' : ''}" data-id="${o.id}" title="${esc(o.name)}${o.stats ? ' · ' + fmtTime(o.stats.seconds) : ''} — click to select, double-click to simulate">${icon(OPS[o.type]?.icon, 13)}<span class="tl-n">${i + 1}</span><span>${esc(o.name)}</span></div>`).join('');
   el.querySelectorAll('.tl-chip').forEach(c => { c.onclick = () => select(c.dataset.id); c.ondblclick = () => { const op = opById(c.dataset.id); if (op) startSim([op]); }; });
+  el.querySelector('.tl-chip.sel')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   const cnt = $('#browserCount'); if (cnt) cnt.textContent = state.ops.length ? `${state.ops.length} ops` : '';
 }
 $('#browserHead').onclick = () => $('#browserPanel').classList.toggle('collapsed');
 $('#tlPlay').onclick = () => startSim();
+// mouse wheel scrolls the timeline sideways; arrows page through it
+$('#timeline').addEventListener('wheel', e => { if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) { e.preventDefault(); $('#timeline').scrollLeft += e.deltaY; } }, { passive: false });
+$('#tlLeft').onclick = () => { $('#timeline').scrollLeft -= 300; };
+$('#tlRight').onclick = () => { $('#timeline').scrollLeft += 300; };
 
 // ------------------------------------------------------------------ browser tree
 function renderTree() {
@@ -466,15 +501,17 @@ function renderOpProps(P, op) {
       { key: 'coolant', label: 'Coolant', type: 'select', options: ['off', 'air', 'mist', 'flood'] },
     ];
     body += `<div class="fields">${fp.map(p => { const x = field(p, f[p.key], v => { op.feeds = { ...op.feeds, [p.key]: v }; invalidate(op); }); binds.push(x.bind); return x.html; }).join('')}</div>`;
-    body += `<div style="padding:0 14px"><button id="calcFeeds">${icon('spark', 15)}Calculate feeds for ${esc(state.material)}</button></div>`;
+    body += `<div style="padding:0 10px;display:flex;gap:6px;flex-wrap:wrap;align-items:center"><button id="calcFeeds">${icon('spark', 15)}Calculate feeds for ${esc(state.material)}</button><span class="conf">Confidence: ${esc((tool ? feedsFor(op.type, tool).confidence : '') || 'starting point')}</span></div>
+      <div style="padding:8px 10px 0"><button id="rateCut">${icon('tools', 15)}Rate this cut</button> <span class="muted-p">Tell me how it went — future feeds adjust.</span></div>`;
   } else {
     const ps = def.params.filter(p => p.tab === tab);
     body += '<div class="fields">';
     for (const p of ps) {
       if (p.type === 'points') {
         const pts = op.params[p.key] || [];
-        body += `<label class="wide">${esc(p.label)}</label><div class="wide"><div class="pts">${pts.length ? pts.map(q => `(${(+q[0]).toFixed(2)}, ${(+q[1]).toFixed(2)})`).join(' → ') : 'No points picked'}</div>
-          <div style="display:flex;gap:6px;margin-top:6px"><button id="pickBtn">${icon('pick', 15)}Pick in viewport</button><button id="pickClr">Clear</button></div></div>`;
+        body += `<label class="wide">${esc(p.label)}<small>One point per line: X, Y (mm). Type exact values or pick them in the 3D view.</small></label><div class="wide">
+          <textarea class="pts-edit" data-ptkey="${p.key}" rows="${Math.min(6, Math.max(2, pts.length + 1))}" placeholder="e.g. 10, 20">${pts.map(q => `${(+q[0]).toFixed(3)}, ${(+q[1]).toFixed(3)}`).join('\n')}</textarea>
+          <div style="display:flex;gap:6px;margin-top:6px"><button data-pick="${p.key}">${icon('pick', 15)}Pick in viewport</button><button data-pickclr="${p.key}">Clear</button></div></div>`;
         continue;
       }
       const x = field(p, op.params[p.key], v => { op.params = { ...op.params, [p.key]: v }; invalidate(op); });
@@ -494,25 +531,35 @@ function renderOpProps(P, op) {
       : op.status === 'running' ? '<div class="box">Generating…</div>' : '<div class="box" style="color:var(--muted)">Not generated yet.</div>';
   const warns = (op.warnings || []).length ? `<div class="warns">${op.warnings.map(w => `<div class="warn-line">${icon('warn', 14)}<span>${esc(w)}</span></div>`).join('')}</div>` : '';
   const reason = op.reason ? `<div class="reason"><b>AI:</b> ${esc(op.reason)}</div>` : '';
+  const help = HELP[op.type] ? `<details class="help"><summary>${icon('chat', 13)}What is ${esc(def.name)}?</summary><p>${esc(HELP[op.type])}</p></details>` : '';
   P.innerHTML = `<div class="panel-head">OPERATION · ${esc(def.group)}</div>
     <div class="props-title">${icon(def.icon, 20)}<input id="opName" value="${esc(op.name)}" /></div>
     <div class="tabs">${tabs.map(t => `<div class="tab ${t === tab ? 'on' : ''}" data-t="${t}">${t}</div>`).join('')}</div>
-    <div class="props-body">${body}${reason}${info}${warns}</div>
+    <div class="props-body">${help}${body}${reason}${info}${warns}</div>
     <div class="props-actions"><button class="primary" id="genOne">${icon('generate', 15)}Generate</button><button id="simOne" title="Simulates this operation starting from the stock left by the operations before it">${icon('simulate', 15)}Simulate this</button><button id="aiOne" title="Ask AI to review and tune this operation">${icon('ai', 15)}AI tune</button></div>`;
   binds.forEach(b => b(P));
   P.querySelectorAll('.tab').forEach(t => t.onclick = () => { propTab[op.id] = t.dataset.t; renderProps(); });
   P.querySelector('#opName').onchange = e => { op.name = e.target.value; renderTree(); persistSoon(); };
-  P.querySelector('#genOne').onclick = () => generateOp(op);
+  P.querySelector('#genOne').onclick = async () => {
+    const b = P.querySelector('#genOne'); b.disabled = true; b.innerHTML = '<span class="spinner"></span>Generating…';
+    stopSim();
+    await generateOp(op);
+    if (op.status === 'ok' && op.stats) toast(`✓ ${op.name} regenerated · ${op.stats.moves.toLocaleString()} moves · ${fmtTime(op.stats.seconds)}`, 'ok');
+  };
   P.querySelector('#simOne').onclick = () => startSim([op]);
   P.querySelector('#aiOne').onclick = () => { toggleChat(true); sendChat(`Review the operation "${op.name}" (id ${op.id}) for my machine and material and tune its parameters/feeds if it would improve it. Explain briefly.`); };
   const ft = P.querySelector('#f_tool');
-  if (ft) ft.onchange = () => { op.toolId = ft.value; op.feeds = calcFeeds(op.type, toolById(op.toolId), state.material, state.machine.limits); invalidate(op); viewer.setTool(toolById(op.toolId)); renderProps(); renderTree(); };
+  if (ft) ft.onchange = () => { op.toolId = ft.value; op.feeds = feedsFor(op.type, toolById(op.toolId)); invalidate(op); viewer.setTool(toolById(op.toolId)); renderProps(); renderTree(); };
   const cf = P.querySelector('#calcFeeds');
-  if (cf) cf.onclick = () => { op.feeds = calcFeeds(op.type, tool, state.material, state.machine.limits); invalidate(op); renderProps(); };
-  const pb = P.querySelector('#pickBtn');
-  if (pb) pb.onclick = () => startPick(op, 'path');
-  const pc = P.querySelector('#pickClr');
-  if (pc) pc.onclick = () => { op.params.path = []; invalidate(op); renderProps(); renderMarkers(); };
+  if (cf) cf.onclick = () => { op.feeds = feedsFor(op.type, tool); invalidate(op); renderProps(); };
+  P.querySelectorAll('[data-pick]').forEach(b => b.onclick = () => startPick(op, b.dataset.pick));
+  P.querySelectorAll('[data-pickclr]').forEach(b => b.onclick = () => { op.params[b.dataset.pickclr] = []; invalidate(op); renderProps(); renderMarkers(); });
+  P.querySelectorAll('.pts-edit').forEach(ta => ta.onchange = () => {
+    const sb = stockBox();
+    const pts = ta.value.split(/\n+/).map(l => l.split(/[,;\s]+/).filter(Boolean).map(Number)).filter(v => v.length >= 2 && v.every(isFinite)).map(v => [v[0], v[1], v[2] ?? sb?.zmax ?? 0]);
+    op.params[ta.dataset.ptkey] = pts; invalidate(op); renderMarkers();
+  });
+  const rc = P.querySelector('#rateCut'); if (rc) rc.onclick = () => openRateCut(op);
 }
 
 function invalidate(op) {
@@ -536,8 +583,16 @@ function renderSetupProps(P) {
       <label>Depth (Y)</label><div class="unit"><input id="sL" value="${s.fixed[1]}" /><span>mm</span></div>
       <label>Height (Z)</label><div class="unit"><input id="sH" value="${s.fixed[2]}" /><span>mm</span></div>
       <label>Top offset</label><div class="unit"><input id="sTop" value="${s.top}" /><span>mm</span></div>`}
-      <label>Work origin (G54)</label><select id="sWcs">${['top-front-left', 'top-center', 'bottom-front-left', 'part origin'].map(w => `<option ${w === s.wcs ? 'selected' : ''}>${w}</option>`).join('')}</select>
+      <label>Work origin (G54)</label><div style="display:flex;gap:4px"><select id="sWcs" style="flex:1;min-width:0">${Object.keys(ZERO_SPOTS).map(w => `<option value="${w}" ${w === s.wcs ? 'selected' : ''}>${ZERO_SPOTS[w].label}</option>`).join('')}</select><button id="zeroBtn" title="Zero-point wizard">${icon('pick', 14)}</button></div>
+      ${state.part ? `<label>Real stock thickness<small>Measured — updates every operation</small></label><div style="display:flex;gap:4px"><div class="unit" style="flex:1"><input id="sThk" value="${stockThickness().toFixed(2)}" /><span>mm</span></div><button id="sThkGo" title="Apply and regenerate">${icon('check', 14)}</button></div>` : ''}
     </div>
+    ${state.part ? `<div class="box"><h4>CLAMPS &amp; KEEP-OUT ZONES</h4>
+      ${(state.fixtures || []).map((fx, i) => `<div class="fx-row">
+        <select data-fx="${i}" data-k="kind"><option value="clamp" ${fx.kind !== 'keep-out' ? 'selected' : ''}>Clamp</option><option value="keep-out" ${fx.kind === 'keep-out' ? 'selected' : ''}>Keep out</option></select>
+        ${['x', 'y', 'w', 'l', 'h'].map(k => `<label class="fx-f"><span>${{ x: 'X', y: 'Y', w: 'W', l: 'L', h: 'H' }[k]}</span><input data-fx="${i}" data-k="${k}" value="${fx[k]}" ${k === 'h' && fx.kind === 'keep-out' ? 'disabled' : ''} /></label>`).join('')}
+        <button class="ghost" data-fxdel="${i}" title="Remove">${icon('trash', 13)}</button></div>`).join('') || '<p class="muted-p">None. Clamps and keep-out zones are avoided by every toolpath and checked in simulation.</p>'}
+      <div style="display:flex;gap:6px;margin-top:6px"><button id="fxAdd">${icon('plus', 14)}Clamp</button><button id="fxAddK">${icon('plus', 14)}Keep-out zone</button></div>
+      <p class="muted-p" style="margin:6px 0 0">X/Y from the stock’s front-left corner, W/L size, H height above the stock top (mm).</p></div>` : ''}
     ${state.part ? `<div class="box"><h4>PART · ${esc(state.part.name)}</h4>
       <div class="stat"><span>Size</span><span>${(b.xmax - b.xmin).toFixed(2)} × ${(b.ymax - b.ymin).toFixed(2)} × ${(b.zmax - b.zmin).toFixed(2)} mm</span></div>
       <div class="stat"><span>Stock</span><span>${(sb.xmax - sb.xmin).toFixed(2)} × ${(sb.ymax - sb.ymin).toFixed(2)} × ${(sb.zmax - sb.zmin).toFixed(2)} mm</span></div>
@@ -564,6 +619,20 @@ function renderSetupProps(P) {
   on('#sSide', v => { s.side = Number(v) || 0; }); on('#sTop', v => { s.top = Number(v) || 0; }); on('#sBot', v => { s.bottom = Number(v) || 0; });
   on('#sW', v => { s.fixed[0] = Number(v); }); on('#sL', v => { s.fixed[1] = Number(v); }); on('#sH', v => { s.fixed[2] = Number(v); });
   on('#sWcs', v => { s.wcs = v; });
+  const zb = P.querySelector('#zeroBtn'); if (zb) zb.onclick = openZeroWizard;
+  const tg = P.querySelector('#sThkGo'); if (tg) tg.onclick = async () => {
+    const t = Number(P.querySelector('#sThk').value), partH = state.part.bounds.zmax - state.part.bounds.zmin;
+    if (!(t >= partH - 1e-6)) return toast(`Stock must be at least the part height (${partH.toFixed(2)} mm)`, 'warn');
+    applyThickness(t); await generateAll();
+  };
+  P.querySelectorAll('[data-fx]').forEach(el => el.onchange = () => {
+    const fx = state.fixtures[+el.dataset.fx]; const k = el.dataset.k;
+    fx[k] = k === 'kind' ? el.value : Number(el.value);
+    fixturesChanged(k === 'kind');
+  });
+  P.querySelectorAll('[data-fxdel]').forEach(b => b.onclick = () => { state.fixtures.splice(+b.dataset.fxdel, 1); fixturesChanged(true); });
+  const fa = P.querySelector('#fxAdd'); if (fa) fa.onclick = () => addFixture('clamp');
+  const fk = P.querySelector('#fxAddK'); if (fk) fk.onclick = () => addFixture('keep-out');
   const pu = P.querySelector('#pUnits'); if (pu) pu.onchange = () => reorientPart({ units: pu.value });
   const pup = P.querySelector('#pUp'); if (pup) pup.onchange = () => reorientPart({ upAxis: pup.value });
   P.querySelectorAll('[data-r]').forEach(b => b.onclick = () => { const r = [...state.part.rotation]; r[+b.dataset.r] = (r[+b.dataset.r] + 90) % 360; reorientPart({ rotation: r }); });
@@ -590,6 +659,28 @@ function renderMachineProps(P) {
   P.querySelector('#mEdit').onclick = openMachineDialog;
 }
 
+// ------------------------------------------------------------------ clamps & keep-out zones
+function addFixture(kind = 'clamp') {
+  if (!state.part) return toast('Import a part first', 'warn');
+  const sb = stockBox(), W = sb.xmax - sb.xmin;
+  const n = (state.fixtures || []).length + 1;
+  state.fixtures = state.fixtures || [];
+  state.fixtures.push(kind === 'clamp'
+    ? { kind, name: `Clamp ${n}`, x: -10, y: +((sb.ymax - sb.ymin) / 2 - 8).toFixed(1), w: 12, l: 16, h: 12 }
+    : { kind, name: `Keep-out ${n}`, x: 0, y: 0, w: 20, l: 20, h: 0 });
+  select('setup');
+  fixturesChanged(true);
+  toast(kind === 'clamp' ? 'Clamp added — set its position in the Setup panel' : 'Keep-out zone added', 'ok');
+}
+let fxT = null;
+function fixturesChanged(rerender) {
+  refreshScene(); persistSoon();
+  if (rerender) renderProps();
+  for (const op of state.ops) if (op.moves) op.status = 'ok';
+  clearTimeout(fxT);
+  if (state.ops.some(o => o.moves)) fxT = setTimeout(() => generateAll(), 700);
+}
+
 function setupChanged() {
   for (const op of state.ops) op.status = 'pending';
   state.summary = null;
@@ -602,6 +693,7 @@ function refreshScene() {
   const sb = stockBox();
   viewer.setStock(sb, state.view.stock);
   viewer.setWCS(wcsPoint());
+  viewer.setFixtures(fixtureBoxes());
   viewer.setMachineOffset(machineOffset());
   viewer.setMachineVisible(state.view.machine);
   viewer.setEnvelope(state.machine.envelope.min, state.machine.envelope.max, state.view.machine);
@@ -621,7 +713,7 @@ function renderMarkers() {
   markers.clear();
   const op = opById(state.selected);
   if (!op) return;
-  const pts = op.params?.path || [];
+  const pts = [...(op.params?.path || []), ...(op.params?.tabPoints || [])];
   const mat = new THREE.MeshBasicMaterial({ color: 0x3d9bff, depthTest: false });
   const sb = stockBox();
   pts.forEach(p => { const m = new THREE.Mesh(new THREE.SphereGeometry(0.9, 12, 8), mat); m.position.set(p[0], p[1], p[2] ?? sb?.zmax ?? 0); m.renderOrder = 20; markers.add(m); });
@@ -632,7 +724,7 @@ function renderMarkers() {
 }
 
 // ------------------------------------------------------------------ picking
-function startPick(op, key) {
+function startPick(op, key = 'path') {
   state.picking = { opId: op.id, key };
   $('#pickbar').classList.remove('hidden');
   $('#pickText').textContent = `Picking points for ${op.name} — click on the model`;
@@ -645,11 +737,12 @@ $('#pickClear').onclick = () => { const op = opById(state.picking?.opId); if (op
 
 // ------------------------------------------------------------------ part import
 function importPart() {
-  const fi = $('#fileInput'); fi.accept = ACCEPT; fi.value = '';
+  const fi = $('#fileInput'); fi.accept = ACCEPT + ',.svg,.dxf'; fi.value = '';
   fi.onchange = () => fi.files[0] && loadPartFile(fi.files[0]);
   fi.click();
 }
 async function loadPartFile(file, opts = {}) {
+  if (/.(svg|dxf)$/i.test(file.name) && !opts.silent) return openImport2D(file);
   busy(`Loading ${file.name}`);
   try {
     const obj = await loadModelFile(file);
@@ -723,7 +816,7 @@ function addOp(type, init = {}) {
   const op = {
     id: uid(), type, name: init.name || `${OPS[type].name}${count > 1 ? ' ' + count : ''}`, toolId: tool.id,
     params: { ...opDefaults(type), ...(init.params || {}) },
-    feeds: { ...calcFeeds(type, tool, state.material, state.machine.limits), ...(init.feeds || {}) },
+    feeds: { ...feedsFor(type, tool), ...(init.feeds || {}) },
     reason: init.reason || '', status: 'pending', visible: true, moves: null, warnings: [],
   };
   const idx = init.after ? state.ops.findIndex(o => o.id === init.after) + 1 : state.ops.length;
@@ -746,6 +839,58 @@ function generateOp(op, opts) {
   return genChain;
 }
 const failed = op => op.status === 'error' || (op.status === 'ok' && !op.moves?.length);
+const DRILLY = new Set(['drill', 'bore', 'thread', 'circular']);
+// only roughing-style operations are trimmed; finishing passes are never removed
+const TRIMMABLE = new Set(['face', 'adaptive', 'adaptive2d', 'pocket', 'pocket2d', 'contour2d', 'slot', 'circular']);
+const trimFor = op => state.settings.trimAir !== false && TRIMMABLE.has(op.type);
+const needsStock = op => trimFor(op) || !!op.params?.restOnly;
+
+// Clamps / keep-out zones as boxes in part coordinates (positions are entered from the stock's front-left corner).
+function fixtureBoxes() {
+  const sb = stockBox(); if (!sb) return [];
+  return (state.fixtures || []).filter(f => f.enabled !== false).map(f => ({
+    xmin: sb.xmin + +f.x, ymin: sb.ymin + +f.y, xmax: sb.xmin + +f.x + +f.w, ymax: sb.ymin + +f.y + +f.l,
+    ztop: f.kind === 'keep-out' ? sb.zmax + 0.5 : sb.zmax + +f.h, zbot: f.kind === 'keep-out' ? sb.zmin : sb.zmax, kind: f.kind, name: f.name,
+  }));
+}
+function genRequest(op, tool) {
+  return {
+    op: { type: op.type, params: op.params }, tool, stock: stockBox(), fixtures: fixtureBoxes(),
+    machine: { ...state.machine.limits, rigidity: state.machine.rigidity, safeMode: state.settings.safeMode, fixtureClearance: state.settings.fixtureClearance },
+  };
+}
+function dynamics() {
+  const m = state.machine;
+  return { accel: m.accel, junction: m.junction, factor: m.timeFactor || 1 };
+}
+function applyResult(op, r, fw) {
+  op.moves = r.moves;
+  const current = state.ops.includes(op); // the user may have switched project meanwhile
+  const est = estimateTime(r.moves, op.feeds, state.machine.limits.rapid, dynamics());
+  op.stats = { moves: r.moves.length / 4, ...est, resolved: r.resolved, ms: r.ms, bounds: moveBounds(r.moves), trim: r.trim, travelSaved: r.travelSaved };
+  op.warnings = [...fw, ...(r.warnings || [])];
+  if (r.trim?.runs) op.warnings.push(`Skipped ${r.trim.runs} air-cut section(s) — saves about ${fmtTime(r.trim.saved / Math.max(1, op.feeds.feed) * 60)}`);
+  if (!r.moves.length) op.warnings.push('No toolpath was produced — check heights, tool size and geometry');
+  op.status = 'ok';
+  if (current) viewer.setToolpath(op.id, r.moves, { visible: op.visible !== false, selected: state.selected === op.id });
+}
+// Replays the operations before `op` into the remaining-stock map on worker 0.
+async function prepareStock(op) {
+  await ensureModel(0);
+  await workOn(0, 'stockReset', { stock: stockBox() });
+  for (const p of state.ops) {
+    if (p === op) break;
+    if (p.status === 'ok' && p.moves?.length && p.visible !== false) await workOn(0, 'stockApply', { moves: p.moves, tool: toolById(p.toolId), trim: false });
+  }
+}
+async function finishWithStock(op, tool, req, raw) {
+  let r = raw;
+  if (op.params?.restOnly) r = await workOn(0, 'generate', { ...req, useRemain: true });
+  const t = await workOn(0, 'stockApply', { moves: r.moves, tool, trim: trimFor(op) });
+  if (trimFor(op)) r = { ...r, moves: t.moves, trim: { saved: t.saved, runs: t.removedRuns } };
+  return r;
+}
+
 async function doGenerate(op, { noFix = false } = {}) {
   if (!state.ops.includes(op)) return;
   const tool = toolById(op.toolId);
@@ -753,19 +898,14 @@ async function doGenerate(op, { noFix = false } = {}) {
   op.status = 'running'; renderTree(); if (state.selected === op.id) renderProps();
   status(`Generating ${op.name}…`);
   try {
-    await ensureWorkerModel();
     const { feeds, warn: fw } = clampFeeds(op.feeds, state.machine.limits);
     op.feeds = feeds;
-    const r = await work('generate', { op: { type: op.type, params: op.params }, tool, machine: state.machine.limits, stock: stockBox() });
-    op.moves = r.moves;
-    const current = state.ops.includes(op); // the user may have switched project meanwhile
-    const est = estimateTime(r.moves, op.feeds, state.machine.limits.rapid);
-    op.stats = { moves: r.moves.length / 4, ...est, resolved: r.resolved, ms: r.ms, bounds: moveBounds(r.moves) };
-    op.warnings = [...fw, ...r.warnings];
-    if (!r.moves.length) op.warnings.push('No toolpath was produced — check heights, tool size and geometry');
-    op.status = 'ok';
-    if (current) viewer.setToolpath(op.id, r.moves, { visible: op.visible !== false, selected: state.selected === op.id });
-    status(`${op.name}: ${op.stats.moves.toLocaleString()} moves, ${fmtTime(est.seconds)}`);
+    const req = genRequest(op, tool);
+    let r = null;
+    if (!op.params?.restOnly) { const wi = pickWorker(); await ensureModel(wi); r = await workOn(wi, 'generate', req); }
+    if (needsStock(op)) { await prepareStock(op); r = await finishWithStock(op, tool, req, r); }
+    applyResult(op, r, fw);
+    status(`${op.name}: ${op.stats.moves.toLocaleString()} moves, ${fmtTime(op.stats.seconds)}`);
   } catch (e) {
     if (e.cancelled) { op.status = 'pending'; renderTree(); return; }
     op.status = 'error'; op.error = e.message; console.error(e);
@@ -775,31 +915,67 @@ async function doGenerate(op, { noFix = false } = {}) {
   updateTotals(); persistSoon();
   if (!noFix && failed(op)) scheduleFix([op]);
 }
-// Generate every operation with a progress bar; failed ones are handed to the AI to fix.
+
+// Generate every operation with a progress bar. Independent work runs in parallel on all
+// workers; then one pass in order trims air cuts / rest-machines against the remaining stock.
 async function generateAll(panel) {
   if (!state.part) return toast('Import a part first', 'warn');
   if (!state.ops.length) return toast('No operations yet — add some or use AI Plan', 'warn');
+  stopSim();
   const own = !panel;
   panel = panel || new TaskPanel('Generating toolpaths', { cancel: true });
   const ops = state.ops.slice();
   const t0 = performance.now();
-  panel.phase('Calculating toolpaths', { from: panel.pos, to: own ? 0.9 : 0.92, expectedMs: ops.length * 1500 });
-  for (const [i, op] of ops.entries()) {
-    if (panel.cancelled) break;
-    panel.status(`Calculating ${op.name} (${i + 1}/${ops.length})`);
-    panel.setFraction(i / ops.length, ((performance.now() - t0) / Math.max(1, i)) * (ops.length - i));
-    await generateOp(op, { noFix: true });
-    if (op.status === 'ok' && op.stats) panel.status(`✓ ${op.name} — ${fmtTime(op.stats.seconds)}`, 'ok');
-    else if (failed(op)) panel.status(`✗ ${op.name} failed`, 'bad');
+  panel.phase(`Calculating toolpaths on ${pool.length} worker${pool.length > 1 ? 's' : ''}`, { from: panel.pos, to: own ? 0.75 : 0.85, expectedMs: ops.length * 1200 });
+  const raw = new Map(), errs = new Map(), fws = new Map();
+  for (const op of ops) { op.status = 'running'; const { feeds, warn } = clampFeeds(op.feeds, state.machine.limits); op.feeds = feeds; fws.set(op, warn); }
+  renderTree();
+  let done = 0;
+  const queue = ops.filter(o => !o.params?.restOnly && toolById(o.toolId));
+  const runOne = async () => {
+    while (queue.length && !panel.cancelled) {
+      const op = queue.shift();
+      const wi = pickWorker();
+      try { await ensureModel(wi); raw.set(op, await workOn(wi, 'generate', genRequest(op, toolById(op.toolId)))); }
+      catch (e) { if (!e.cancelled) errs.set(op, e); }
+      done++;
+      panel.setFraction(done / ops.length, ((performance.now() - t0) / done) * (ops.length - done) / pool.length);
+      panel.status(`${errs.has(op) ? '✗' : '✓'} calculated ${op.name}`, errs.has(op) ? 'bad' : '');
+    }
+  };
+  await Promise.all(pool.map(() => runOne()));
+  if (!panel.cancelled) {
+    const anyStock = ops.some(needsStock);
+    panel.phase(anyStock ? 'Trimming air cuts & tracking leftover stock' : 'Finishing up', { from: panel.pos, to: own ? 0.9 : 0.92, expectedMs: ops.length * 400 });
+    if (anyStock) { await ensureModel(0); await workOn(0, 'stockReset', { stock: stockBox() }); }
+    for (const [i, op] of ops.entries()) {
+      if (panel.cancelled) break;
+      const tool = toolById(op.toolId);
+      try {
+        if (!tool) throw new Error('Tool not found in library');
+        if (errs.has(op)) throw errs.get(op);
+        let r = raw.get(op);
+        if (anyStock) r = await finishWithStock(op, tool, genRequest(op, tool), r);
+        applyResult(op, r, fws.get(op) || []);
+        panel.status(`✓ ${op.name} — ${fmtTime(op.stats.seconds)}${op.stats.trim?.runs ? ` (skipped ${op.stats.trim.runs} air cuts)` : ''}`, 'ok');
+      } catch (e) {
+        if (e.cancelled) { op.status = 'pending'; continue; }
+        op.status = 'error'; op.error = e.message; panel.status(`✗ ${op.name} failed`, 'bad');
+      }
+      panel.setFraction((i + 1) / ops.length);
+      renderTree();
+    }
   }
+  for (const op of ops) if (op.status === 'running') op.status = 'pending';
+  renderTree(); if (opById(state.selected)) renderProps(); updateTotals(); persistSoon();
   if (!panel.cancelled) {
     const bad = state.ops.filter(failed);
-    if (bad.length && state.autoFix !== false) await runFixQueue(bad, panel);
+    if (bad.length && state.autoFix !== false && state.settings.autoFix !== false) await runFixQueue(bad, panel);
   }
   const total = totalTime();
   if (own) {
     if (panel.cancelled) { panel.close(); toast('Stopped — some toolpaths were not generated', 'warn'); }
-    else panel.finish(`All toolpaths ready · total cycle time ${fmtTime(total.seconds)}`);
+    else panel.finish(`All toolpaths ready · total cycle time ${fmtTime(total.seconds)}`, [['Simulate all', () => startSim(), true]]);
   }
   return total;
 }
@@ -822,12 +998,13 @@ async function runFixQueue(ops, panel) {
   ops.forEach(o => { if ((o._fixTries || 0) < 2) fixQueue.add(o); });
   if (!fixQueue.size) return;
   fixing = true;
+  const pid = projects.active; // stop if the user switches to another project meanwhile
   const own = !panel;
   panel = panel || new TaskPanel('Datum CAM is fixing a failed toolpath', { cancel: true });
-  while (fixQueue.size && !panel.cancelled) {
+  while (fixQueue.size && !panel.cancelled && projects.active === pid) {
     const op = fixQueue.values().next().value; fixQueue.delete(op);
     if (!state.ops.includes(op) || !failed(op)) continue;
-    while ((op._fixTries || 0) < 2 && failed(op) && !panel.cancelled && state.ops.includes(op)) {
+    while ((op._fixTries || 0) < 2 && failed(op) && !panel.cancelled && state.ops.includes(op) && projects.active === pid) {
       op._fixTries = (op._fixTries || 0) + 1;
       const problem = op.status === 'error' ? (op.error || 'error') : `Generated 0 moves. Warnings: ${(op.warnings || []).join('; ') || 'none'}`;
       op.status = 'fixing'; renderTree();
@@ -839,6 +1016,7 @@ async function runFixQueue(ops, panel) {
         const { done, touched } = applyActions(j.actions || [], { generate: false });
         panel.status(j.reply || done.join(', '), 'ai');
         for (const t of touched) await generateOp(t, { noFix: true });
+        if (projects.active !== pid) { panel.status('Stopped — you switched project', 'bad'); break; }
         if (!state.ops.includes(op)) { panel.status(`Removed “${op.name}” (not needed)`, 'ok'); break; }
         if (!failed(op)) { op.reason = `Auto-fixed by AI: ${j.reply || ''}`; panel.status(`✓ ${op.name} fixed`, 'ok'); }
         else op.status = op.moves ? 'ok' : 'error';
@@ -851,6 +1029,7 @@ async function runFixQueue(ops, panel) {
     if (failed(op) && state.ops.includes(op)) { op.status = op.moves ? 'ok' : 'error'; renderTree(); }
   }
   fixing = false;
+  if (projects.active !== pid) fixQueue.clear();
   if (own) {
     const still = state.ops.filter(failed);
     if (panel.cancelled) panel.close();
@@ -885,7 +1064,7 @@ function startSim(only) {
   if (!list.length) return toast('Generate toolpaths first', 'warn');
   stopSim();
   const sb = stockBox();
-  const entries = list.map(o => ({ op: o, tool: toolById(o.toolId), moves: o.moves, feeds: o.feeds }));
+  const entries = list.map(o => ({ op: o, tool: toolById(o.toolId), moves: o.moves, feeds: o.feeds, seconds: o.stats?.seconds }));
   const tl = new Timeline(entries, state.machine.limits.rapid);
   const ss = new StockSim(sb);
   // simulating a later operation: start from the stock left by all operations before it
@@ -907,13 +1086,15 @@ function startSim(only) {
   }
   // part heights for gouge highlighting
   const Hp = buildHeightmap(state.part.geometry.attributes.position.array, { xmin: sb.xmin - 1, ymin: sb.ymin - 1, xmax: sb.xmax + 1, ymax: sb.ymax + 1 }, Math.max(0.1, ss.rx));
-  const partZ = new Float32Array(ss.nx * ss.ny);
-  for (let j = 0; j < ss.ny; j++) for (let i = 0; i < ss.nx; i++) {
-    let m = Infinity;
-    for (const [dx, dy] of [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]) { const v = sample(Hp, sb.xmin + (i + dx) * ss.rx, sb.ymin + (j + dy) * ss.ry); m = Math.min(m, v); }
-    partZ[j * ss.nx + i] = m <= NEG ? -Infinity : m;
-  }
-  sim = { tl, ss, t: 0, idx: 0, playing: true, ei: -1, partZ, gouge: 0 };
+  // part height under each simulation cell, as the minimum within ~0.4 mm: small sideways
+  // differences at vertical walls (mesh facets, grid steps) are not reported as gouges
+  const raw = new Float32Array(ss.nx * ss.ny);
+  for (let j = 0; j < ss.ny; j++) for (let i = 0; i < ss.nx; i++) { const v = sample(Hp, sb.xmin + i * ss.rx, sb.ymin + j * ss.ry); raw[j * ss.nx + i] = v <= NEG ? -Infinity : v; }
+  const rad = Math.max(2, Math.ceil(0.4 / Math.min(ss.rx, ss.ry)));
+  const tmp = new Float32Array(raw.length), partZ = new Float32Array(raw.length);
+  for (let j = 0; j < ss.ny; j++) for (let i = 0; i < ss.nx; i++) { let m = Infinity; for (let d = -rad; d <= rad; d++) { const ii = i + d; if (ii >= 0 && ii < ss.nx) m = Math.min(m, raw[j * ss.nx + ii]); } tmp[j * ss.nx + i] = m; }
+  for (let j = 0; j < ss.ny; j++) for (let i = 0; i < ss.nx; i++) { let m = Infinity; for (let d = -rad; d <= rad; d++) { const jj = j + d; if (jj >= 0 && jj < ss.ny) m = Math.min(m, tmp[jj * ss.nx + i]); } partZ[j * ss.nx + i] = m; }
+  sim = { tl, ss, t: 0, idx: 0, playing: true, ei: -1, partZ, gouge: 0, fx: fixtureBoxes(), clamps: [], holder: [], seen: new Set() };
   viewer.setSimMesh(state.view.stock ? ss.group : null);
   $('#simbar').classList.add('on');
   state._viewBefore = { part: state.view.part, stock: state.view.stock };
@@ -942,7 +1123,7 @@ function advanceSim(t) {
   let budget = 400000;
   while (sim.idx <= end && sim.idx < tl.segs.length && budget-- > 0) {
     const s = tl.segs[sim.idx];
-    if (s.ei !== sim.ei) { sim.ei = s.ei; ss.setTool(tl.entries[s.ei].tool); viewer.setTool(tl.entries[s.ei].tool); }
+    if (s.ei !== sim.ei) { sim.ei = s.ei; ss.cur = s.ei; ss.setTool(tl.entries[s.ei].tool); viewer.setTool(tl.entries[s.ei].tool); }
     if (s.dwell) { sim.idx++; continue; }
     if (sim.idx === end && t < s.t1) {
       const f = (t - s.t0) / Math.max(1e-9, s.t1 - s.t0);
@@ -951,7 +1132,7 @@ function advanceSim(t) {
       viewer.moveTool(...p);
       break;
     }
-    if (s.cut) ss.segment(s.a, s.b);
+    if (s.cut) { simChecks(s, tl.entries[s.ei]); ss.segment(s.a, s.b); }
     viewer.moveTool(...s.b);
     sim.idx++;
   }
@@ -962,12 +1143,40 @@ function advanceSim(t) {
   const e = tl.entries[sim.ei];
   if (e) status(`Simulating: ${e.op.name} · T${e.tool.number}`);
 }
+// Collision checks while simulating: clamps / keep-out zones, and material deeper than the flutes (holder rub).
+function simChecks(s, e) {
+  const R = e.tool.diameter / 2, [x, y, z] = s.b;
+  for (const f of sim.fx) {
+    if (x > f.xmin - R && x < f.xmax + R && y > f.ymin - R && y < f.ymax + R && z < f.ztop) {
+      const key = `c${e.op.id}${f.name}`;
+      if (!sim.seen.has(key)) { sim.seen.add(key); sim.clamps.push({ opId: e.op.id, name: f.name, t: s.t1, x, y, z }); }
+    }
+  }
+  const flute = e.tool.fluteLength || e.tool.diameter * 3;
+  const top = sim.ss.heightAt(x, y);
+  if (top - z > flute + 0.5) {
+    const key = `h${e.op.id}`;
+    if (!sim.seen.has(key)) { sim.seen.add(key); sim.holder.push({ opId: e.op.id, t: s.t1, depth: top - z, flute }); }
+  }
+}
+const INTENDED_CUT = new Set(['chamfer2d', 'engrave', 'vcarve', 'trace', 'slot', 'project', 'thread']);
 function finishSimReport() {
-  const { ss, partZ } = sim;
-  let g = 0, worst = 0;
-  for (let k = 0; k < ss.h.length; k++) { const d = partZ[k] - ss.h[k]; if (d > 0.05) { g++; worst = Math.max(worst, d); } }
-  if (g) toast(`Possible gouges in ${g} cells (max ${worst.toFixed(2)} mm) — shown in red. Small values near sharp edges can be grid artefacts.`, 'warn');
-  else toast('Simulation complete — no gouges detected', 'ok');
+  const { ss, partZ, tl } = sim;
+  const gouges = new Map();
+  for (let k = 0; k < ss.h.length; k++) {
+    const d = partZ[k] - ss.h[k];
+    if (d <= 0.08) continue;
+    const ei = ss.owner[k]; if (ei < 0) continue;
+    const op = tl.entries[ei].op;
+    if (INTENDED_CUT.has(op.type)) continue; // chamfers, engraving, V-carving, threads cut into the part on purpose
+    const g = gouges.get(op.id) || { cells: 0, depth: 0, x: 0, y: 0, t: tl.segs.find(sg => sg.ei === ei)?.t0 ?? 0 };
+    g.cells++;
+    if (d > g.depth) { g.depth = d; g.x = ss.stock.xmin + (k % ss.nx) * ss.rx; g.y = ss.stock.ymin + Math.floor(k / ss.nx) * ss.ry; }
+    gouges.set(op.id, g);
+  }
+  // ignore single-cell specks (grid noise along sharp edges)
+  for (const [id, g] of gouges) if (g.cells < 3 && g.depth < 0.3) gouges.delete(id);
+  showSimReport({ gouges, clamps: sim.clamps, holder: sim.holder });
 }
 function stopSim() {
   if (!sim) return;
@@ -980,6 +1189,7 @@ function stopSim() {
 $('#simPlay').onclick = () => { if (!sim) return startSim(); sim.playing = !sim.playing; if (sim.playing && sim.t >= sim.tl.total) sim.t = 0; $('#simPlay').innerHTML = icon(sim.playing ? 'pause' : 'simulate'); };
 $('#simSlider').oninput = e => { if (!sim) return; sim.playing = false; $('#simPlay').innerHTML = icon('simulate'); sim.t = sim.tl.total * e.target.value / 1000; advanceSim(sim.t); };
 $('#simClose').onclick = stopSim;
+$('#simResume').onclick = () => { if (sim) { sim.playing = false; $('#simPlay').innerHTML = icon('simulate'); resumeFromSim(); } };
 $('#simStock').onchange = e => { if (sim) viewer.setSimMesh(e.target.checked ? sim.ss.group : null); };
 $('#simPaths').onchange = e => { state.view.paths = e.target.checked; viewer.setAllToolpathsVisible(e.target.checked); };
 
@@ -1350,7 +1560,8 @@ async function runPlan({ quality, notes, mode }) {
     panel.status('Sent 4 views + feature analysis + your tools and machine limits');
     const r = await runAI(panel, {
       kind: 'plan', images: shots, label: `${aiName()} is planning the toolpaths`,
-      prompt: planPrompt({ summary, material: state.material, machine: state.machine.limits, tools: state.tools, quality, notes, stock: stockBox() }),
+      prompt: planPrompt({ summary, material: state.material, machine: { ...state.machine.limits, stiffness: RIGIDITY[state.machine.rigidity]?.name, safeFirstCut: !!state.settings.safeMode }, tools: state.tools, quality, stock: stockBox(),
+        notes: [notes, fixtureBoxes().length ? `Clamps / keep-out zones (part coordinates, toolpaths must stay clear): ${JSON.stringify(fixtureBoxes().map(f => ({ kind: f.kind, x: [+f.xmin.toFixed(1), +f.xmax.toFixed(1)], y: [+f.ymin.toFixed(1), +f.ymax.toFixed(1)], top: +f.ztop.toFixed(1) })))}` : ''].filter(Boolean).join(String.fromCharCode(10)) }),
     });
     const plan = r.json;
     console.log('AI plan', r);
@@ -1502,44 +1713,97 @@ function applyActions(actions, { generate = true } = {}) {
 function openPostDialog() {
   const ready = state.ops.filter(o => o.visible !== false);
   if (!ready.length) return toast('No operations to post', 'warn');
-  const p = state.post;
+  const p = state.post, st = state.settings;
+  const tcOpt = (v, label) => `<option value="${v}" ${st.toolChange === v ? 'selected' : ''}>${label}</option>`;
   const dlg = modal({
-    title: 'Post process', iconName: 'post',
+    title: 'Post process — save G-code', iconName: 'post',
     body: `<div class="cols"><div><div class="fields">
         <label>Post processor</label><select id="pPost">${Object.entries(POSTS).map(([k, v]) => `<option value="${k}" ${k === p.post ? 'selected' : ''}>${v.name}</option>`).join('')}</select>
         <label>Output units</label><select id="pUnits"><option ${p.units === 'mm' ? 'selected' : ''}>mm</option><option ${p.units === 'inch' ? 'selected' : ''}>inch</option></select>
         <label>Program name</label><input id="pName" value="${esc(p.programName)}" />
         <label>Program number</label><input id="pNum" value="${esc(p.programNumber)}" />
         <label>Spindle spin-up dwell (s)</label><input id="pDelay" value="${esc(p.spindleDelay ?? 3)}" />
+        <label>Tool changes</label><select id="pTc">${tcOpt('pause', 'Pause, I re-zero Z')}${tcOpt('probe', 'Pause + touch-plate probe')}${tcOpt('split', 'One file per tool')}${tcOpt('m6', 'M6 (controller handles it)')}</select>
       </div>
+      <p class="muted-p" style="margin-top:6px">Touch-plate position and thickness are in Settings → G-code &amp; tool changes.</p>
       <h5>OPERATIONS</h5>${ready.map(o => `<label class="chk" style="padding:3px 0"><input type="checkbox" data-op="${o.id}" checked /> ${esc(o.name)} <span style="color:var(--dim)">(${esc(toolLabel(toolById(o.toolId)))}${o.status !== 'ok' ? ', will be generated' : ''})</span></label>`).join('')}
+      <h5>CHECK BEFORE SAVING</h5><div id="pCheck" class="box"><span class="muted-p">Runs when you preview or save.</span></div>
       </div><div><h5>PREVIEW</h5><pre class="code" id="pPrev">Click "Preview" to post…</pre></div></div>`,
-    foot: `<button id="pCancel">Close</button><button id="pPreview">${icon('post', 15)}Preview</button><button class="primary" id="pSave">${icon('download', 15)}Post &amp; save</button>`,
+    foot: `<button id="pCancel">Close</button><button id="pList">${icon('tools', 15)}Tool-change checklist</button><button id="pPreview">${icon('post', 15)}Preview</button><button class="primary" id="pSave">${icon('download', 15)}Post &amp; save</button>`,
   });
   const read = () => {
     p.post = dlg.querySelector('#pPost').value; p.units = dlg.querySelector('#pUnits').value;
     p.programName = dlg.querySelector('#pName').value; p.programNumber = Number(dlg.querySelector('#pNum').value) || 1001;
     p.spindleDelay = Number(dlg.querySelector('#pDelay').value) || 0;
+    st.toolChange = dlg.querySelector('#pTc').value;
     persistSoon();
     return [...dlg.querySelectorAll('[data-op]')].filter(c => c.checked).map(c => opById(c.dataset.op));
   };
-  const build = async () => {
+  const entriesFor = async () => {
     const ops = read();
     for (const o of ops) if (o.status !== 'ok') await generateOp(o);
-    const sb = stockBox();
-    const entries = ops.filter(o => o.status === 'ok').map(o => ({ op: o, tool: toolById(o.toolId), moves: o.moves }));
-    return postProcess(entries, { ...p, wcs: wcsPoint(), safeZ: sb.zmax + 10 });
+    return ops.filter(o => o.status === 'ok' && o.moves?.length).map(o => ({ op: o, tool: toolById(o.toolId), moves: o.moves }));
+  };
+  const opts = () => ({ ...p, wcs: wcsPoint(), safeZ: stockBox().zmax + 10, toolChange: st.toolChange === 'split' ? 'pause' : st.toolChange, probe: st.probe });
+  const showCheck = code => {
+    const issues = checkGcode(code, p.post);
+    dlg.querySelector('#pCheck').innerHTML = issues.map(([k, t]) => `<div class="chk-line ${k}">${k === 'ok' ? '✓' : k === 'warn' ? '⚠' : '✗'} ${esc(t)}</div>`).join('');
+    return issues;
   };
   dlg.querySelector('#pCancel').onclick = closeModal;
-  dlg.querySelector('#pPreview').onclick = async () => { const code = await build(); const lines = code.split('\n'); dlg.querySelector('#pPrev').textContent = lines.slice(0, 400).join('\n') + (lines.length > 400 ? `\n… (${lines.length.toLocaleString()} lines total)` : ''); };
+  dlg.querySelector('#pList').onclick = async () => showToolChecklist(await entriesFor());
+  dlg.querySelector('#pPreview').onclick = async () => {
+    const code = postProcess(await entriesFor(), opts());
+    const lines = code.split('\n');
+    dlg.querySelector('#pPrev').textContent = lines.slice(0, 400).join('\n') + (lines.length > 400 ? `\n… (${lines.length.toLocaleString()} lines total)` : '');
+    showCheck(code);
+  };
   dlg.querySelector('#pSave').onclick = async () => {
-    const code = await build();
+    const entries = await entriesFor();
+    if (!entries.length) return toast('Nothing to save', 'warn');
     const ext = { fanuc: 'nc', haas: 'nc', mach: 'tap', linuxcnc: 'ngc', grbl: 'nc', grblHAL: 'nc', uccnc: 'tap', marlin: 'gcode' }[p.post] || 'nc';
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([code], { type: 'text/plain' }));
-    a.download = `${(p.programName || 'program').replace(/[^\w.-]+/g, '_')}.${ext}`;
-    a.click(); URL.revokeObjectURL(a.href);
-    toast(`Saved ${a.download} (${code.split('\n').length.toLocaleString()} lines)`, 'ok');
+    const base = (p.programName || 'program').replace(/[^\w.-]+/g, '_');
+    const full = postProcess(entries, opts());
+    const issues = showCheck(full);
+    if (issues.some(i => i[0] === 'bad') && !(await confirmDialog('The G-code check found problems', issues.filter(i => i[0] === 'bad').map(i => '• ' + i[1]).join('\n') + '\n\nSave anyway?', 'Save anyway'))) return;
+    if (st.toolChange === 'split') {
+      // one file per tool, numbered in the order to run them
+      const groups = [];
+      for (const e of entries) { const g = groups[groups.length - 1]; if (g && g.tool.number === e.tool.number) g.list.push(e); else groups.push({ tool: e.tool, list: [e] }); }
+      groups.forEach((g, i) => {
+        const code = postProcess(g.list, opts());
+        setTimeout(() => downloadBlob(new Blob([code], { type: 'text/plain' }), `${base}_${String(i + 1).padStart(2, '0')}_T${g.tool.number}_${(g.tool.name || g.tool.type).replace(/[^\w.-]+/g, '_')}.${ext}`), i * 400);
+      });
+      toast(`Saving ${groups.length} files — one per tool change, numbered in run order`, 'ok');
+      showToolChecklist(entries);
+    } else {
+      downloadBlob(new Blob([full], { type: 'text/plain' }), `${base}.${ext}`);
+      toast(`Saved ${base}.${ext} (${full.split('\n').length.toLocaleString()} lines)`, 'ok');
+    }
+  };
+}
+
+// Printable list of every tool change, in order, with what to do at each one.
+function showToolChecklist(entries) {
+  const groups = [];
+  for (const e of entries) { const g = groups[groups.length - 1]; if (g && g.tool.number === e.tool.number) g.list.push(e); else groups.push({ tool: e.tool, list: [e] }); }
+  const mode = state.settings.toolChange;
+  const step = (g, i) => i === 0
+    ? 'Load this bit, zero X, Y and Z (see the zero-point wizard), start the program.'
+    : mode === 'probe' ? 'The machine stops and moves to the touch plate spot. Swap the bit, put the plate under it, press Resume — it measures Z — remove the plate, press Resume.'
+      : mode === 'split' ? `Open file ${String(i + 1).padStart(2, '0')}. Swap the bit, re-zero Z only (don’t touch X/Y), start the file.`
+        : mode === 'm6' ? 'The controller stops for the tool change (or swaps automatically if you have a tool changer).'
+          : 'The program pauses. Swap the bit, re-zero Z only (don’t touch X/Y), press Resume.';
+  const secs = g => g.list.reduce((a, e) => a + (e.op.stats?.seconds || 0), 0);
+  const html = `<h2 style="margin:0 0 4px">${esc(activeProject()?.name || 'Job')} — tool changes</h2><p class="muted-p">${groups.length} tool(s), ${groups.length - 1} change(s). Total ≈ ${fmtTime(groups.reduce((a, g) => a + secs(g), 0))}</p>
+    ${groups.map((g, i) => `<div class="tc-step"><div class="tc-n">${i + 1}</div><div><b>T${g.tool.number} · ${esc(toolLabel(g.tool))} ${esc(g.tool.name || '')}</b><p>${esc(step(g, i))}</p><small>${g.list.map(e => esc(e.op.name)).join(' · ')} — about ${fmtTime(secs(g))}</small></div><input type="checkbox" title="done" /></div>`).join('')}`;
+  const dlg = modal({ title: 'Tool-change checklist', iconName: 'tools', narrow: true, body: `<div id="tcList">${html}</div>`, foot: `<button id="tcPrint">${icon('post', 14)}Print</button><button class="primary" id="tcOk">Done</button>` });
+  dlg.querySelector('#tcOk').onclick = closeModal;
+  dlg.querySelector('#tcPrint').onclick = () => {
+    const w = window.open('', '_blank', 'width=700,height=900');
+    if (!w) return toast('Allow pop-ups to print', 'warn');
+    w.document.write(`<html><head><title>Tool changes</title><style>body{font:14px system-ui;padding:24px}.tc-step{display:flex;gap:12px;border-bottom:1px solid #ccc;padding:10px 0}.tc-n{font-size:22px;font-weight:700;width:30px}small{color:#555}</style></head><body>${html}</body></html>`);
+    w.document.close(); w.print();
   };
 }
 
@@ -1659,6 +1923,8 @@ async function checkAI() {
   } catch { /* server offline */ }
 }
 
+$('#btnSettings').onclick = () => openSettings();
+
 // ------------------------------------------------------------------ appearance (light / dark)
 const mqDark = window.matchMedia('(prefers-color-scheme: dark)');
 function applyTheme() {
@@ -1682,7 +1948,7 @@ document.querySelectorAll('#viewcube button').forEach(b => b.onclick = () => {
   else viewer.view(v);
 });
 document.addEventListener('keydown', e => {
-  if (e.target.closest('input, textarea, select, [contenteditable]')) return;
+  if (e.target.closest?.('input, textarea, select, [contenteditable]')) return;
   if (e.key === 'Delete' && opById(state.selected)) deleteOp(state.selected);
   if (e.key === 'Escape') { stopPick(); closeMenus(); }
   if (e.key === 'f') viewer.fit();
@@ -1691,6 +1957,853 @@ document.addEventListener('keydown', e => {
 const vw = $('.viewport-wrap');
 vw.addEventListener('dragover', e => e.preventDefault());
 vw.addEventListener('drop', e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) loadPartFile(f); });
+
+// =================================================================== feature pack
+// Settings, zero wizard, stock thickness, flip jobs, nesting, 2D import + inlays, cut log,
+// tool backups, simulation report, resume-from-here, shortcuts, export/import of all projects.
+
+// ------------------------------------------------------------------ small helpers
+function downloadBlob(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+function parseTime(s) {
+  const p = String(s).trim().split(':').map(Number);
+  if (p.some(isNaN)) return null;
+  return p.reduce((a, v) => a * 60 + v, 0);
+}
+// Binary STL from a BufferGeometry (used to store generated parts like nests and 2D imports)
+function geometryToSTL(geo) {
+  const g = geo.index ? geo.toNonIndexed() : geo;
+  const p = g.attributes.position.array, n = p.length / 9;
+  const buf = new ArrayBuffer(84 + n * 50), dv = new DataView(buf);
+  dv.setUint32(80, n, true);
+  let o = 84;
+  for (let t = 0; t < n; t++) {
+    o += 12;
+    for (let k = 0; k < 9; k++) { dv.setFloat32(o, p[t * 9 + k], true); o += 4; }
+    o += 2;
+  }
+  return new Blob([buf], { type: 'model/stl' });
+}
+// Make a new project tab from a geometry (+ optional operations and stock settings).
+async function createProjectFromGeometry(name, geometry, { ops = [], stock = null, material = null, fixtures = [] } = {}) {
+  const id = uid();
+  await store.put(partKey(id), { name: `${name}.stl`, blob: geometryToSTL(geometry) });
+  localStorage.setItem('datum.project.' + id, JSON.stringify({
+    stock: stock || DEFAULT_STOCK(), material: material || state.material, chat: [], fixtures,
+    ops: ops.map(o => ({ id: uid(), visible: true, reason: '', ...o })),
+    part: { name: `${name}.stl`, units: 'mm', upAxis: 'Z', rotation: [0, 0, 0] },
+  }));
+  projects.list.push({ id, name });
+  await switchProject(id);
+  return id;
+}
+function opInit(type, toolId, params = {}, name) {
+  const tool = toolById(toolId);
+  return { type, name: name || OPS[type].name, toolId, params: { ...opDefaults(type), ...params }, feeds: feedsFor(type, tool) };
+}
+function ensureTool(spec) {
+  const found = state.tools.find(t => t.type === spec.type && Math.abs(t.diameter - spec.diameter) < 1e-3 && (spec.angle == null || t.angle === spec.angle));
+  if (found) return found;
+  const nt = { flutes: 2, fluteLength: spec.diameter * 2, shankDiameter: Math.min(spec.diameter, 6.35), material: 'carbide', ...spec, id: 'T' + uid(), number: Math.max(0, ...state.tools.map(t => t.number || 0)) + 1 };
+  state.tools.push(nt); persistSoon();
+  return nt;
+}
+
+// ------------------------------------------------------------------ settings page
+function openSettings(section) {
+  const s = state.settings, m = state.machine, p = state.post;
+  const opt = (v, cur, label = v) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(label)}</option>`;
+  const log = Object.entries(state.cutLog);
+  const backups = JSON.parse(localStorage.getItem('datum.toolBackups') || '[]');
+  const est = totalTime();
+  const dlg = modal({
+    title: 'Settings', iconName: 'gear',
+    body: `<div class="settings">
+      <nav class="set-nav">${['General', 'Machine & run time', 'Feeds & speeds', 'G-code & tool changes', 'Tools & data', 'Keyboard'].map(x => `<a data-sec="${x}">${x}</a>`).join('')}</nav>
+      <div class="set-body">
+      <section id="sec-General"><h5>GENERAL</h5><div class="fields">
+        <label>Appearance</label><select data-s="theme">${opt('auto', state.theme, 'Follow Windows')}${opt('light', state.theme, 'Light')}${opt('dark', state.theme, 'Dark')}</select>
+        <label>AI provider</label><select data-s="provider">${opt('claude', state.provider, 'Claude')}${opt('codex', state.provider, 'ChatGPT')}</select>
+        <label>AI fixes failed operations automatically</label><input type="checkbox" data-s="autoFix" ${s.autoFix !== false ? 'checked' : ''} />
+        <label>Skip cuts in the air<small>Removes passes that never touch material (uses the stock left by earlier operations)</small></label><input type="checkbox" data-s="trimAir" ${s.trimAir !== false ? 'checked' : ''} />
+        <label>Clamp clearance<small>Extra distance kept from clamps and keep-out zones</small></label><div class="unit"><input data-s="fixtureClearance" value="${s.fixtureClearance}" /><span>mm</span></div>
+      </div><p class="muted-p">🔒 Everything — projects, parts, tools — is stored on this computer and works offline. Only the AI features use the internet, through your own Claude / ChatGPT login.</p></section>
+
+      <section id="sec-Machine & run time"><h5>MACHINE &amp; RUN TIME</h5><div class="fields">
+        <label>Machine</label><button id="setMachine">${icon('machine', 14)}${esc(m.name)}…</button>
+        <label>Machine stiffness<small>Scales automatic depths of cut and feeds</small></label><select data-m="rigidity">${Object.entries(RIGIDITY).map(([k, v]) => opt(k, m.rigidity, v.name)).join('')}</select>
+        <label>Acceleration X<small>GRBL $120</small></label><div class="unit"><input data-acc="x" value="${m.accel.x}" /><span>mm/s²</span></div>
+        <label>Acceleration Y<small>GRBL $121</small></label><div class="unit"><input data-acc="y" value="${m.accel.y}" /><span>mm/s²</span></div>
+        <label>Acceleration Z<small>GRBL $122</small></label><div class="unit"><input data-acc="z" value="${m.accel.z}" /><span>mm/s²</span></div>
+        <label>Junction deviation<small>GRBL $11</small></label><div class="unit"><input data-m="junction" value="${m.junction}" /><span>mm</span></div>
+      </div>
+      <div class="box"><h4>CALIBRATE RUN TIMES FROM A REAL JOB</h4>
+        <p class="muted-p">This project is estimated at <b>${fmtTime(est.seconds)}</b>${m.timeFactor && m.timeFactor !== 1 ? ` (calibration ×${m.timeFactor.toFixed(2)})` : ''}. If you ran it, type how long it really took:</p>
+        <div style="display:flex;gap:6px"><input id="realTime" placeholder="mm:ss" style="width:110px" /><button id="calib">Calibrate</button><button id="calibReset">Reset</button></div></div></section>
+
+      <section id="sec-Feeds & speeds"><h5>FEEDS &amp; SPEEDS</h5><div class="fields">
+        <label>Safe first cut<small>Gentler feeds and depths — use for a new material, machine or bit</small></label><input type="checkbox" data-s="safeMode" ${s.safeMode ? 'checked' : ''} />
+      </div>
+      <h5>WHAT YOU TOLD ME ABOUT REAL CUTS</h5>
+      ${log.length ? `<table class="grid"><tr><th>Bit / material</th><th>Feed</th><th>Speed</th><th>Ratings</th><th></th></tr>${log.map(([k, v]) => `<tr><td>${esc(k.replace(/\|/g, ' · '))}</td><td>×${v.feed.toFixed(2)}</td><td>×${v.rpm.toFixed(2)}</td><td>${v.n}</td><td><button class="ghost" data-dellog="${esc(k)}">${icon('trash', 13)}</button></td></tr>`).join('')}</table>` : '<p class="muted-p">Nothing yet. After a job, open an operation and click <b>Rate this cut</b>.</p>'}</section>
+
+      <section id="sec-G-code & tool changes"><h5>G-CODE</h5><div class="fields">
+        <label>Post processor</label><select data-p="post">${Object.entries(POSTS).map(([k, v]) => opt(k, p.post, v.name)).join('')}</select>
+        <label>Units</label><select data-p="units">${opt('mm', p.units)}${opt('inch', p.units)}</select>
+        <label>Spindle spin-up wait</label><div class="unit"><input data-p="spindleDelay" value="${p.spindleDelay ?? 3}" /><span>s</span></div>
+      </div>
+      <h5>TOOL CHANGES</h5><div class="fields">
+        <label>How tool changes work</label><select data-s="toolChange">${opt('pause', s.toolChange, 'Pause and wait (re-zero Z yourself)')}${opt('probe', s.toolChange, 'Pause, then probe Z with a touch plate')}${opt('split', s.toolChange, 'One file per tool')}${opt('m6', s.toolChange, 'Send M6 (automatic / controller-managed)')}</select>
+        <label>Probe position X / Y<small>In work coordinates, where the touch plate sits</small></label><div style="display:flex;gap:4px"><input data-probe="x" value="${s.probe.x}" style="width:50%" /><input data-probe="y" value="${s.probe.y}" style="width:50%" /></div>
+        <label>Touch plate thickness</label><div class="unit"><input data-probe="plate" value="${s.probe.plate}" /><span>mm</span></div>
+        <label>Probe speed</label><div class="unit"><input data-probe="feed" value="${s.probe.feed}" /><span>mm/min</span></div>
+        <label>Max probe travel</label><div class="unit"><input data-probe="depth" value="${s.probe.depth}" /><span>mm</span></div>
+      </div><p class="muted-p">${esc(toolChangeInfo())}</p></section>
+
+      <section id="sec-Tools & data"><h5>TOOLS</h5>
+        <div class="btn-row"><button id="setTools">${icon('tools', 14)}Tool library…</button><button id="tExport">${icon('download', 14)}Export tools</button><button id="tImport">${icon('upload', 14)}Import tools</button></div>
+        ${backups.length ? `<p class="muted-p" style="margin-top:8px">Automatic backups:</p>${backups.map((b, i) => `<div class="plan-op"><div style="flex:1">${new Date(b.at).toLocaleString()}<small>${b.tools.length} tools</small></div><button data-restore="${i}">Restore</button></div>`).join('')}` : ''}
+        <h5>PROJECTS</h5>
+        <div class="btn-row"><button id="allExport">${icon('download', 14)}Export all projects</button><button id="allImport">${icon('upload', 14)}Import projects</button></div>
+        <p class="muted-p" style="margin-top:8px">One file with every project and part — use it as a backup or to move to another PC.</p></section>
+
+      <section id="sec-Keyboard"><h5>KEYBOARD SHORTCUTS</h5>${SHORTCUTS.map(([k, d]) => `<div class="stat"><span>${esc(d)}</span><kbd>${esc(k)}</kbd></div>`).join('')}</section>
+      </div></div>`,
+    foot: '<button class="primary" id="setDone">Done</button>',
+  });
+  const save = () => { persistSoon(); updateTotals(); renderTree(); };
+  dlg.querySelectorAll('[data-sec]').forEach(a => a.onclick = () => dlg.querySelector(`[id="sec-${a.dataset.sec}"]`).scrollIntoView({ behavior: 'smooth' }));
+  dlg.querySelectorAll('[data-s]').forEach(el => el.onchange = () => {
+    const k = el.dataset.s, v = el.type === 'checkbox' ? el.checked : el.value;
+    if (k === 'theme') { state.theme = v; applyTheme(); }
+    else if (k === 'provider') setProvider(v);
+    else s[k] = k === 'fixtureClearance' ? Number(v) || 0 : v;
+    save();
+  });
+  dlg.querySelectorAll('[data-m]').forEach(el => el.onchange = () => { m[el.dataset.m] = el.dataset.m === 'junction' ? Number(el.value) : el.value; save(); });
+  dlg.querySelectorAll('[data-acc]').forEach(el => el.onchange = () => { m.accel[el.dataset.acc] = Number(el.value) || m.accel[el.dataset.acc]; save(); });
+  dlg.querySelectorAll('[data-p]').forEach(el => el.onchange = () => { p[el.dataset.p] = el.dataset.p === 'spindleDelay' ? Number(el.value) : el.value; save(); });
+  dlg.querySelectorAll('[data-probe]').forEach(el => el.onchange = () => { s.probe[el.dataset.probe] = Number(el.value); save(); });
+  dlg.querySelectorAll('[data-dellog]').forEach(b => b.onclick = () => { delete state.cutLog[b.dataset.dellog]; save(); openSettings('Feeds & speeds'); });
+  dlg.querySelector('#setMachine').onclick = () => { closeModal(); openMachineDialog(); };
+  dlg.querySelector('#setTools').onclick = () => { closeModal(); openToolDialog(); };
+  dlg.querySelector('#calib').onclick = () => {
+    const real = parseTime(dlg.querySelector('#realTime').value);
+    if (!real || !est.seconds) return toast('Type the real time as mm:ss (or h:mm:ss)', 'warn');
+    const base = est.seconds / (m.timeFactor || 1);
+    m.timeFactor = Math.min(5, Math.max(0.2, real / base));
+    regenStats(); save(); toast(`Run times calibrated (×${m.timeFactor.toFixed(2)})`, 'ok'); openSettings('Machine & run time');
+  };
+  dlg.querySelector('#calibReset').onclick = () => { m.timeFactor = 1; regenStats(); save(); openSettings('Machine & run time'); };
+  dlg.querySelector('#tExport').onclick = () => downloadBlob(new Blob([JSON.stringify({ format: 'datum-cam-tools', tools: state.tools }, null, 2)], { type: 'application/json' }), 'datum-cam-tools.json');
+  dlg.querySelector('#tImport').onclick = () => pickFile('.json', async f => {
+    const o = JSON.parse(await f.text());
+    const list = o.tools || o;
+    if (!Array.isArray(list)) throw new Error('Not a tool library file');
+    backupTools();
+    state.tools = list; persist(); toast(`Imported ${list.length} tools`, 'ok'); openSettings('Tools & data');
+  });
+  dlg.querySelectorAll('[data-restore]').forEach(b => b.onclick = () => { backupTools(); state.tools = structuredClone(backups[+b.dataset.restore].tools); persist(); toast('Tool library restored', 'ok'); openSettings('Tools & data'); });
+  dlg.querySelector('#allExport').onclick = exportAllProjects;
+  dlg.querySelector('#allImport').onclick = () => pickFile('.json', importProjectsBundle);
+  dlg.querySelector('#setDone').onclick = closeModal;
+  if (section) setTimeout(() => dlg.querySelector(`[id="sec-${section}"]`)?.scrollIntoView(), 30);
+}
+function regenStats() {
+  for (const op of state.ops) if (op.status === 'ok' && op.moves) op.stats = { ...op.stats, ...estimateTime(op.moves, op.feeds, state.machine.limits.rapid, dynamics()) };
+  updateTotals(); renderTree(); renderProps();
+}
+function pickFile(accept, fn) {
+  const fi = $('#fileInput'); fi.accept = accept; fi.value = '';
+  fi.onchange = async () => { if (!fi.files[0]) return; try { await fn(fi.files[0]); } catch (e) { toast(e.message, 'err'); } };
+  fi.click();
+}
+function backupTools() {
+  const b = JSON.parse(localStorage.getItem('datum.toolBackups') || '[]');
+  const last = b[0];
+  if (last && JSON.stringify(last.tools) === JSON.stringify(state.tools)) return;
+  b.unshift({ at: Date.now(), tools: structuredClone(state.tools) });
+  localStorage.setItem('datum.toolBackups', JSON.stringify(b.slice(0, 10)));
+}
+async function exportAllProjects() {
+  persist();
+  const out = { format: 'datum-cam-bundle', version: 1, global: JSON.parse(localStorage.getItem('datum.global') || '{}'), projects: [] };
+  for (const p of projects.list) {
+    const proj = JSON.parse(localStorage.getItem('datum.project.' + p.id) || '{}');
+    const pf = await store.get(partKey(p.id));
+    out.projects.push({ name: p.name, project: proj, partData: pf ? await blobToB64(pf.blob) : null });
+  }
+  downloadBlob(new Blob([JSON.stringify(out)], { type: 'application/json' }), `datum-cam-all-projects-${new Date().toISOString().slice(0, 10)}.json`);
+  toast(`Exported ${out.projects.length} projects`, 'ok');
+}
+async function importProjectsBundle(f) {
+  const o = JSON.parse(await f.text());
+  if (o.format !== 'datum-cam-bundle') throw new Error('Not a Datum CAM projects file');
+  let last = null;
+  for (const p of o.projects) {
+    const id = uid();
+    if (p.partData && p.project.part) await store.put(partKey(id), { name: p.project.part.name, blob: await (await fetch(p.partData)).blob() });
+    localStorage.setItem('datum.project.' + id, JSON.stringify(p.project));
+    projects.list.push({ id, name: p.name }); last = id;
+  }
+  if (last) await switchProject(last);
+  toast(`Imported ${o.projects.length} projects`, 'ok');
+}
+
+// ------------------------------------------------------------------ zero point wizard
+const ZERO_SPOTS = {
+  'top-front-left': { label: 'Top, front-left corner', at: [0, 0, 1], how: 'Jog to the front-left corner of the stock’s top face. Touch off X and Y on the left and front edges (edge finder or probe), and Z on the top surface.' },
+  'top-front-right': { label: 'Top, front-right corner', at: [1, 0, 1], how: 'Touch off X on the right edge, Y on the front edge, Z on top.' },
+  'top-back-left': { label: 'Top, back-left corner', at: [0, 1, 1], how: 'Touch off X on the left edge, Y on the back edge, Z on top.' },
+  'top-back-right': { label: 'Top, back-right corner', at: [1, 1, 1], how: 'Touch off X on the right edge, Y on the back edge, Z on top.' },
+  'top-center': { label: 'Top, centre', at: [0.5, 0.5, 1], how: 'Find the centre of the stock (probe both X edges and both Y edges, or measure), Z on the top surface.' },
+  'bottom-front-left': { label: 'Bottom, front-left (spoilboard)', at: [0, 0, 0], how: 'X/Y at the front-left corner, Z zeroed on the spoilboard/table — handy when stock thickness varies.' },
+  'bottom-center': { label: 'Bottom, centre', at: [0.5, 0.5, 0], how: 'X/Y at the stock centre, Z on the spoilboard/table.' },
+  'part origin': { label: 'Part’s own origin', at: null, how: 'Uses the origin of the imported model (its 0,0,0). Only pick this if you know where that is on your stock.' },
+};
+function zeroSVG(at, on) {
+  // little isometric block with the chosen corner marked
+  const P = (x, y, z) => [60 + (x - y) * 48, 70 + (x + y) * 22 - z * 38];
+  const pts = (a) => a.map(p => P(...p).join(',')).join(' ');
+  const top = pts([[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]]), front = pts([[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]]), side = pts([[1, 0, 0], [1, 1, 0], [1, 1, 1], [1, 0, 1]]);
+  // view from the front-left: y goes "into" the screen
+  const dot = at ? P(at[0], at[1], at[2]) : null;
+  return `<svg viewBox="0 0 130 120" width="130" height="110"><polygon points="${front}" fill="var(--panel3)" stroke="var(--line2)"/><polygon points="${side}" fill="var(--panel2)" stroke="var(--line2)"/><polygon points="${top}" fill="var(--field)" stroke="var(--line2)"/>
+    ${dot ? `<circle cx="${dot[0]}" cy="${dot[1]}" r="6" fill="${on ? 'var(--accent)' : '#ffd60a'}" stroke="#000" stroke-width="1"/>` : '<text x="65" y="115" text-anchor="middle" font-size="10" fill="var(--muted)">model origin</text>'}</svg>`;
+}
+function openZeroWizard() {
+  if (!state.part) return toast('Import a part first', 'warn');
+  const cur = state.stock.wcs;
+  const dlg = modal({
+    title: 'Where will you zero the machine?', iconName: 'pick',
+    body: `<p class="muted-p">Pick the spot you’ll touch off on. Datum CAM writes the G-code so that spot is X0 Y0 Z0 (G54). The yellow dot in the 3D view shows it.</p>
+      <div class="zero-grid">${Object.entries(ZERO_SPOTS).map(([k, z]) => `<div class="zero-card ${k === cur ? 'on' : ''}" data-z="${k}">${zeroSVG(z.at, k === cur)}<b>${esc(z.label)}</b></div>`).join('')}</div>
+      <div class="ai-card" id="zeroHow"><b>How to zero:</b> ${esc(ZERO_SPOTS[cur]?.how || '')}</div>`,
+    foot: '<button class="primary" id="zDone">Use this zero point</button>',
+  });
+  dlg.querySelectorAll('[data-z]').forEach(c => c.onclick = () => {
+    state.stock.wcs = c.dataset.z;
+    refreshScene(); renderTree(); persistSoon();
+    closeModal(); openZeroWizard();
+  });
+  dlg.querySelector('#zDone').onclick = () => { closeModal(); for (const op of state.ops) if (op.moves) op.status = 'ok'; toast(`Zero point: ${ZERO_SPOTS[state.stock.wcs].label}`, 'ok'); };
+}
+
+// ------------------------------------------------------------------ stock thickness
+function stockThickness() { const s = stockBox(); return s ? s.zmax - s.zmin : 0; }
+function openThicknessDialog() {
+  if (!state.part) return toast('Import a part first', 'warn');
+  const b = state.part.bounds, partH = b.zmax - b.zmin;
+  const dlg = modal({
+    title: 'Real stock thickness', iconName: 'cube', narrow: true,
+    body: `<p class="muted-p">Measured your board and it’s not what the design says? Type the real thickness — every operation updates, including ones that cut to the bottom of the stock.</p>
+      <div class="fields"><label>Current stock thickness</label><b>${stockThickness().toFixed(2)} mm</b>
+      <label>Part height</label><span>${partH.toFixed(2)} mm</span>
+      <label>Measured thickness</label><div class="unit"><input id="thk" value="${stockThickness().toFixed(2)}" /><span>mm</span></div>
+      <label>Extra material goes</label><select id="thkWhere"><option value="top">On top (face it off)</option><option value="bottom">Underneath (part sits higher)</option></select></div>`,
+    foot: '<button id="thkNo">Cancel</button><button class="primary" id="thkOk">Update all operations</button>',
+  });
+  dlg.querySelector('#thkNo').onclick = closeModal;
+  dlg.querySelector('#thkOk').onclick = async () => {
+    const t = Number(dlg.querySelector('#thk').value);
+    if (!(t > 0)) return toast('Type a thickness in mm', 'warn');
+    if (t < partH - 1e-6) return toast(`The part is ${partH.toFixed(2)} mm tall — the stock can’t be thinner`, 'err');
+    applyThickness(t, dlg.querySelector('#thkWhere').value);
+    closeModal();
+    await generateAll();
+  };
+}
+function applyThickness(t, where = 'top') {
+  const s = state.stock, partH = state.part.bounds.zmax - state.part.bounds.zmin;
+  if (s.mode === 'fixed') { s.fixed[2] = t; }
+  const extra = t - partH;
+  if (where === 'bottom') { s.top = Math.min(Number(s.top) || 0, extra); s.bottom = extra - s.top; }
+  else { s.bottom = Math.min(Number(s.bottom) || 0, extra); s.top = extra - s.bottom; }
+  if (s.mode === 'fixed') s.top = Math.max(0, t - partH - (Number(s.bottom) || 0));
+  setupChanged();
+}
+
+// ------------------------------------------------------------------ flip job (two-sided parts)
+function openFlipJob() {
+  if (!state.part) return toast('Import a part first', 'warn');
+  const sb = stockBox(), pb = state.part.bounds;
+  const dlg = modal({
+    title: 'Flip job — machine both sides', iconName: 'setup', narrow: true,
+    body: `<p class="muted-p">Adds two alignment-pin holes to this side, then makes a new “side 2” project with the part flipped over. Drop dowel pins into the holes and the second side lines up exactly.</p>
+      <div class="fields">
+        <label>Flip the part</label><select id="fAxis"><option value="y">Left ↔ right (around the Y axis)</option><option value="x">Front ↔ back (around the X axis)</option></select>
+        <label>Pin diameter</label><div class="unit"><input id="fDia" value="6" /><span>mm</span></div>
+        <label>Pin holes go into the spoilboard</label><div class="unit"><input id="fDepth" value="6" /><span>mm</span></div>
+      </div><div id="fMsg"></div>`,
+    foot: '<button id="fNo">Cancel</button><button class="primary" id="fOk">Create flip job</button>',
+  });
+  dlg.querySelector('#fNo').onclick = closeModal;
+  dlg.querySelector('#fOk').onclick = async () => {
+    const axis = dlg.querySelector('#fAxis').value, dia = Number(dlg.querySelector('#fDia').value) || 6, depth = Number(dlg.querySelector('#fDepth').value) || 6;
+    // pins sit on the flip axis, in the margin between the part and the stock edge
+    const cx = (sb.xmin + sb.xmax) / 2, cy = (sb.ymin + sb.ymax) / 2;
+    const marginA = axis === 'y' ? pb.ymin - sb.ymin : pb.xmin - sb.xmin, marginB = axis === 'y' ? sb.ymax - pb.ymax : sb.xmax - pb.xmax;
+    const need = dia + 2;
+    if (marginA < need || marginB < need) {
+      dlg.querySelector('#fMsg').innerHTML = `<div class="err-line">There isn’t room for the pins: the stock needs at least ${need} mm of extra material ${axis === 'y' ? 'in front of and behind' : 'left and right of'} the part. Increase the stock’s side offset (Setup) and try again.</div>`;
+      return;
+    }
+    const pins = axis === 'y'
+      ? [[cx, sb.ymin + marginA / 2], [cx, sb.ymax - marginB / 2]]
+      : [[sb.xmin + marginA / 2, cy], [sb.xmax - marginB / 2, cy]];
+    const pinTool = state.tools.filter(t => ['drill', 'flat'].includes(t.type) && t.diameter <= dia + 1e-6).sort((a, b) => b.diameter - a.diameter)[0];
+    if (!pinTool) return toast(`Add a drill or end mill of Ø${dia} mm or smaller to the tool library first`, 'warn');
+    // a bit the same size as the pin just drills (pecks) straight down; a smaller end mill spirals the hole out
+    const pinType = Math.abs(pinTool.diameter - dia) < 0.05 ? 'drill' : 'bore';
+    const pinOp = addOp(pinType, { name: `Alignment pin holes Ø${dia}`, toolId: pinTool.id, noSelect: true, noGenerate: true,
+      params: { holeSelect: 'picked points', path: pins.map(p => [+p[0].toFixed(3), +p[1].toFixed(3), sb.zmax]), top: sb.zmax, bottom: sb.zmin - depth, ...(pinType === 'drill' ? { cycle: 'peck' } : {}) } });
+    if (pinType === 'bore') pinOp.params.holeSelect = 'picked points';
+    state.ops.splice(state.ops.indexOf(pinOp), 1); state.ops.unshift(pinOp);   // pins first, while the stock is solid
+    renderTree(); persist();
+    await generateOp(pinOp);
+    // side 2: same part rotated 180° around the flip axis; stock top/bottom swap
+    const side1 = activeProject();
+    const pf = await store.get(partKey(projects.active));
+    const rot = [...state.part.rotation]; rot[axis === 'y' ? 1 : 0] = (rot[axis === 'y' ? 1 : 0] + 180) % 360;
+    const id = uid();
+    await store.put(partKey(id), { name: pf.name, blob: pf.blob });
+    localStorage.setItem('datum.project.' + id, JSON.stringify({
+      stock: { ...state.stock, top: state.stock.bottom, bottom: state.stock.top }, material: state.material, chat: [], fixtures: [], ops: [],
+      part: { name: state.part.name, units: state.part.units, upAxis: state.part.upAxis, rotation: rot },
+    }));
+    projects.list.splice(projects.list.indexOf(side1) + 1, 0, { id, name: `${side1.name} – side 2` });
+    persist(); renderProjectTabs();
+    closeModal();
+    modal({
+      title: 'Flip job ready', iconName: 'check', narrow: true,
+      body: `<ol class="steps">
+        <li>Run <b>${esc(side1.name)}</b> as usual. The first operation drills two pin holes (Ø${dia}) through the stock and ${depth} mm into the spoilboard.</li>
+        <li>When side 1 is done, <b>don’t touch the X/Y zero</b>. Unclamp, flip the stock ${axis === 'y' ? 'left-to-right' : 'front-to-back'} and drop dowel pins through the holes into the spoilboard.</li>
+        <li>Clamp it down. Re-zero <b>Z only</b> on the new top surface.</li>
+        <li>Open the new tab <b>${esc(side1.name)} – side 2</b>, add toolpaths (or use AI Toolpaths) and run it.</li></ol>`,
+      foot: `<button id="flClose">Stay here</button><button class="primary" id="flGo">Open side 2</button>`,
+    });
+    $('#flClose').onclick = closeModal;
+    $('#flGo').onclick = async () => { closeModal(); await switchProject(id); };
+  };
+}
+
+// ------------------------------------------------------------------ nesting (sheet goods)
+function openNesting() {
+  if (!state.part) return toast('Import a part first', 'warn');
+  const pb = state.part.bounds, w = pb.xmax - pb.xmin, l = pb.ymax - pb.ymin;
+  const dlg = modal({
+    title: 'Nest copies on a sheet', iconName: 'cube', narrow: true,
+    body: `<p class="muted-p">Packs copies of this part onto a sheet in rows (with an optional 90° turn when more fit). Makes a new project with the whole sheet as one job.</p>
+      <div class="fields">
+        <label>Sheet width (X)</label><div class="unit"><input id="nW" value="600" /><span>mm</span></div>
+        <label>Sheet length (Y)</label><div class="unit"><input id="nL" value="400" /><span>mm</span></div>
+        <label>Sheet thickness</label><div class="unit"><input id="nT" value="${(pb.zmax - pb.zmin).toFixed(1)}" /><span>mm</span></div>
+        <label>Gap between parts<small>At least the bit diameter + 2 mm</small></label><div class="unit"><input id="nG" value="10" /><span>mm</span></div>
+        <label>Edge margin</label><div class="unit"><input id="nM" value="10" /><span>mm</span></div>
+        <label>How many</label><input id="nN" placeholder="blank = fill the sheet" />
+        <label>Allow 90° rotation</label><input type="checkbox" id="nR" checked />
+      </div><div id="nInfo" class="box"></div>`,
+    foot: '<button id="nNo">Cancel</button><button class="primary" id="nOk">Create nested sheet</button>',
+  });
+  const calc = () => {
+    const W = +dlg.querySelector('#nW').value, L = +dlg.querySelector('#nL').value, G = +dlg.querySelector('#nG').value, M = +dlg.querySelector('#nM').value;
+    const fit = (pw, pl) => ({ nx: Math.max(0, Math.floor((W - 2 * M + G) / (pw + G))), ny: Math.max(0, Math.floor((L - 2 * M + G) / (pl + G))) });
+    const a = fit(w, l), b = dlg.querySelector('#nR').checked ? fit(l, w) : { nx: 0, ny: 0 };
+    const rot = b.nx * b.ny > a.nx * a.ny;
+    const g = rot ? b : a;
+    const want = Number(dlg.querySelector('#nN').value) || g.nx * g.ny;
+    const n = Math.min(want, g.nx * g.ny);
+    dlg.querySelector('#nInfo').innerHTML = g.nx * g.ny ? `Fits <b>${g.nx * g.ny}</b> parts (${g.nx} × ${g.ny}${rot ? ', turned 90°' : ''}). Placing <b>${n}</b>.${want > g.nx * g.ny ? ' <span class="warn-txt">Not all requested copies fit.</span>' : ''}` : '<span class="bad-txt">The part doesn’t fit on this sheet.</span>';
+    return { ...g, rot, n, W, L, G, M };
+  };
+  dlg.querySelectorAll('input').forEach(i => i.oninput = calc);
+  calc();
+  dlg.querySelector('#nNo').onclick = closeModal;
+  dlg.querySelector('#nOk').onclick = async () => {
+    const c = calc();
+    if (!c.n) return;
+    const T = +dlg.querySelector('#nT').value;
+    const base = state.part.geometry.clone();
+    if (c.rot) { base.rotateZ(Math.PI / 2); base.computeBoundingBox(); base.translate(-base.boundingBox.min.x, -base.boundingBox.min.y, 0); }
+    base.computeBoundingBox();
+    const bw = base.boundingBox.max.x, bl = base.boundingBox.max.y;
+    const parts = [];
+    for (let k = 0; k < c.n; k++) {
+      const i = k % c.nx, j = Math.floor(k / c.nx);
+      const g = base.clone(); g.translate(c.M + i * (bw + c.G), c.M + j * (bl + c.G), 0); parts.push(g);
+    }
+    const merged = mergeGeometries(parts.map(g => { const n = g.index ? g.toNonIndexed() : g; for (const k of Object.keys(n.attributes)) if (k !== 'position') n.deleteAttribute(k); return n; }));
+    // a tiny marker triangle at the sheet's far corner keeps the full sheet size when the part is re-normalised
+    const name = `${activeProject().name} – nested ×${c.n}`;
+    closeModal();
+    await createProjectFromGeometry(name, merged, {
+      stock: { mode: 'fixed', side: 0, top: 0, bottom: Math.max(0, T - (state.part.bounds.zmax - state.part.bounds.zmin)), fixed: [c.W, c.L, T], wcs: 'top-front-left' },
+      material: state.material,
+    });
+    toast(`Nested ${c.n} parts on a ${c.W} × ${c.L} mm sheet`, 'ok');
+  };
+}
+
+// ------------------------------------------------------------------ 2D drawing import (SVG / DXF) with check-up
+function parseDXF(text) {
+  const lines = text.split(/\r?\n/);
+  const pairs = [];
+  for (let i = 0; i + 1 < lines.length; i += 2) pairs.push([parseInt(lines[i].trim(), 10), lines[i + 1].trim()]);
+  let units = null;
+  for (let i = 0; i < pairs.length - 2; i++) if (pairs[i][0] === 9 && pairs[i][1] === '$INSUNITS') { units = { 1: 'inch', 4: 'mm', 5: 'cm', 6: 'm' }[parseInt(pairs[i + 1][1], 10)] || null; break; }
+  const polys = [];
+  const arcPts = (cx, cy, r, a0, a1) => {
+    if (a1 <= a0) a1 += 360;
+    const n = Math.max(8, Math.ceil((a1 - a0) / 5)), out = [];
+    for (let k = 0; k <= n; k++) { const a = (a0 + (a1 - a0) * k / n) * Math.PI / 180; out.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]); }
+    return out;
+  };
+  const bulgeArc = (p, q, b) => {
+    // arc between p and q with DXF bulge b (tan(θ/4))
+    const th = 4 * Math.atan(b), d = Math.hypot(q[0] - p[0], q[1] - p[1]);
+    if (Math.abs(b) < 1e-9 || d < 1e-9) return [q];
+    const r = d / (2 * Math.sin(th / 2));
+    const mx = (p[0] + q[0]) / 2, my = (p[1] + q[1]) / 2, h = Math.sqrt(Math.max(0, r * r - d * d / 4)) * Math.sign(b) * (Math.abs(th) > Math.PI ? -1 : 1);
+    const ux = -(q[1] - p[1]) / d, uy = (q[0] - p[0]) / d;
+    const cx = mx + ux * h, cy = my + uy * h;
+    const a0 = Math.atan2(p[1] - cy, p[0] - cx); let a1 = Math.atan2(q[1] - cy, q[0] - cx);
+    if (b > 0 && a1 < a0) a1 += 2 * Math.PI; if (b < 0 && a1 > a0) a1 -= 2 * Math.PI;
+    const n = Math.max(4, Math.ceil(Math.abs(a1 - a0) / (Math.PI / 36))), out = [];
+    for (let k = 1; k <= n; k++) { const a = a0 + (a1 - a0) * k / n; out.push([cx + Math.abs(r) * Math.cos(a), cy + Math.abs(r) * Math.sin(a)]); }
+    return out;
+  };
+  let i = pairs.findIndex(p => p[0] === 2 && p[1] === 'ENTITIES');
+  if (i < 0) i = 0;
+  while (i < pairs.length) {
+    if (pairs[i][0] !== 0) { i++; continue; }
+    const type = pairs[i][1]; i++;
+    const ent = [];
+    while (i < pairs.length && pairs[i][0] !== 0) ent.push(pairs[i++]);
+    const g = c => ent.filter(e => e[0] === c).map(e => parseFloat(e[1]));
+    const g1 = (c, d = 0) => { const v = g(c); return v.length ? v[0] : d; };
+    if (type === 'LINE') polys.push({ pts: [[g1(10), g1(20)], [g1(11), g1(21)]], closed: false });
+    else if (type === 'CIRCLE') polys.push({ pts: arcPts(g1(10), g1(20), g1(40), 0, 360).slice(0, -1), closed: true });
+    else if (type === 'ARC') polys.push({ pts: arcPts(g1(10), g1(20), g1(40), g1(50), g1(51)), closed: false });
+    else if (type === 'LWPOLYLINE') {
+      const xs = g(10), ys = g(20), closed = (g1(70) & 1) === 1;
+      // bulges follow their vertex; collect in order
+      const verts = []; let cur = null;
+      for (const [c, v] of ent) { if (c === 10) { cur = { x: +v, y: 0, b: 0 }; verts.push(cur); } else if (c === 20 && cur) cur.y = +v; else if (c === 42 && cur) cur.b = +v; }
+      const pts = [];
+      verts.forEach((v, k) => { const p = [v.x, v.y]; if (!k) pts.push(p); const nx = verts[k + 1] || (closed ? verts[0] : null); if (nx) pts.push(...bulgeArc(p, [nx.x, nx.y], v.b)); });
+      if (closed && pts.length > 1) pts.pop();
+      if (xs.length === ys.length && pts.length >= 2) polys.push({ pts, closed });
+    } else if (type === 'POLYLINE') {
+      const closed = (g1(70) & 1) === 1; const pts = [];
+      while (i < pairs.length && !(pairs[i][0] === 0 && pairs[i][1] === 'SEQEND')) {
+        if (pairs[i][0] === 0 && pairs[i][1] === 'VERTEX') {
+          i++; let x = 0, y = 0;
+          while (i < pairs.length && pairs[i][0] !== 0) { if (pairs[i][0] === 10) x = +pairs[i][1]; if (pairs[i][0] === 20) y = +pairs[i][1]; i++; }
+          pts.push([x, y]);
+        } else i++;
+      }
+      if (pts.length >= 2) polys.push({ pts, closed });
+    } else if (type === 'SPLINE') {
+      const xs = g(11).length ? g(11) : g(10), ys = g(21).length ? g(21) : g(20);
+      const pts = xs.map((x, k) => [x, ys[k]]).filter(p => isFinite(p[1]));
+      if (pts.length >= 2) polys.push({ pts, closed: (g1(70) & 1) === 1 });
+    } else if (type === 'EOF') break;
+  }
+  return { polys, units };
+}
+async function parseSVG(text) {
+  const { SVGLoader } = await import('three/addons/loaders/SVGLoader.js');
+  const data = new SVGLoader().parse(text);
+  const polys = [];
+  for (const path of data.paths) for (const sp of path.subPaths) {
+    const pts = sp.getPoints(24).map(v => [v.x, -v.y]); // SVG y goes down
+    if (pts.length < 2) continue;
+    const closed = sp.autoClose || Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) < 1e-6;
+    if (closed && pts.length > 2) pts.pop();
+    polys.push({ pts, closed });
+  }
+  const doc = new DOMParser().parseFromString(text, 'image/svg+xml').documentElement;
+  const wAttr = doc.getAttribute('width') || '', vb = (doc.getAttribute('viewBox') || '').split(/[\s,]+/).map(Number);
+  let units = null, scale = null;
+  const m = /^([\d.]+)\s*(mm|cm|in|pt|px)?$/.exec(wAttr.trim());
+  if (m && vb.length === 4 && vb[2] > 0) {
+    const w = parseFloat(m[1]), u = m[2] || 'px';
+    const mm = { mm: 1, cm: 10, in: 25.4, pt: 25.4 / 72, px: 25.4 / 96 }[u] * w;
+    scale = mm / vb[2]; units = u === 'px' ? null : 'mm-from-svg';
+  }
+  return { polys, units, svgScale: scale };
+}
+// join open pieces whose ends touch (within tol) into longer chains; close chains that meet themselves
+function joinPolys(polys, tol) {
+  const closed = polys.filter(p => p.closed).map(p => ({ pts: p.pts, closed: true }));
+  let open = polys.filter(p => !p.closed).map(p => p.pts.slice());
+  const d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let a = 0; a < open.length && !changed; a++) for (let b = 0; b < open.length && !changed; b++) {
+      if (a === b) continue;
+      const A = open[a], B = open[b];
+      let joined = null;
+      if (d(A[A.length - 1], B[0]) <= tol) joined = [...A, ...B.slice(1)];
+      else if (d(A[A.length - 1], B[B.length - 1]) <= tol) joined = [...A, ...B.slice(0, -1).reverse()];
+      else if (d(A[0], B[0]) <= tol) joined = [...A.slice().reverse(), ...B.slice(1)];
+      if (joined) { open = open.filter((_, k) => k !== a && k !== b); open.push(joined); changed = true; }
+    }
+  }
+  const stillOpen = [];
+  for (const p of open) {
+    if (p.length > 2 && d(p[0], p[p.length - 1]) <= tol) closed.push({ pts: p.slice(0, -1), closed: true });
+    else stillOpen.push({ pts: p, closed: false });
+  }
+  return { closed, open: stillOpen };
+}
+function polyArea(pts) { let a = 0; for (let i = 0; i < pts.length; i++) { const p = pts[i], q = pts[(i + 1) % pts.length]; a += p[0] * q[1] - q[0] * p[1]; } return a / 2; }
+function pointInPoly(pt, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i], b = poly[j];
+    if ((a[1] > pt[1]) !== (b[1] > pt[1]) && pt[0] < (b[0] - a[0]) * (pt[1] - a[1]) / (b[1] - a[1] + 1e-12) + a[0]) inside = !inside;
+  }
+  return inside;
+}
+// closed loops → THREE.Shapes with holes (even nesting depth = solid, odd = hole)
+function loopsToShapes(loops) {
+  const L = loops.map(p => ({ pts: p.pts, area: Math.abs(polyArea(p.pts)) })).sort((a, b) => b.area - a.area);
+  for (const l of L) {
+    l.parent = null; l.depth = 0;
+    for (const o of L) if (o !== l && o.area > l.area && pointInPoly(l.pts[0], o.pts)) { if (!l.parent || o.area < l.parent.area) l.parent = o; }
+  }
+  for (const l of L) { let d = 0, p = l.parent; while (p) { d++; p = p.parent; } l.depth = d; }
+  const shapes = [];
+  for (const l of L.filter(x => x.depth % 2 === 0)) {
+    const pts = polyArea(l.pts) < 0 ? l.pts.slice().reverse() : l.pts;
+    const sh = new THREE.Shape(pts.map(p => new THREE.Vector2(p[0], p[1])));
+    for (const h of L.filter(x => x.parent === l)) {
+      const hp = polyArea(h.pts) > 0 ? h.pts.slice().reverse() : h.pts;
+      sh.holes.push(new THREE.Path(hp.map(p => new THREE.Vector2(p[0], p[1]))));
+    }
+    shapes.push(sh);
+  }
+  return shapes;
+}
+function extrude(shapes, z0, h) {
+  const g = new THREE.ExtrudeGeometry(shapes, { depth: h, bevelEnabled: false, curveSegments: 24 });
+  g.translate(0, 0, z0);
+  return g;
+}
+// Build a part from 2D shapes. mode: 'cutout' | 'pockets' | 'raised'
+function buildFrom2D(loops, { mode, thickness, depth, margin, mirror }) {
+  let pts = loops.map(l => ({ pts: l.pts.map(p => [mirror ? -p[0] : p[0], p[1]]) }));
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const l of pts) for (const p of l.pts) { x0 = Math.min(x0, p[0]); y0 = Math.min(y0, p[1]); x1 = Math.max(x1, p[0]); y1 = Math.max(y1, p[1]); }
+  const off = mode === 'cutout' ? 0 : margin;
+  pts = pts.map(l => ({ pts: l.pts.map(p => [p[0] - x0 + off, p[1] - y0 + off]) }));
+  const W = x1 - x0 + 2 * off, Lh = y1 - y0 + 2 * off;
+  const shapes = loopsToShapes(pts);
+  const parts = [];
+  if (mode === 'cutout') parts.push(extrude(shapes, 0, thickness));
+  else if (mode === 'pockets') {
+    parts.push(extrude([new THREE.Shape([new THREE.Vector2(0, 0), new THREE.Vector2(W, 0), new THREE.Vector2(W, Lh), new THREE.Vector2(0, Lh)])], 0, thickness - depth));
+    const board = new THREE.Shape([new THREE.Vector2(0, 0), new THREE.Vector2(W, 0), new THREE.Vector2(W, Lh), new THREE.Vector2(0, Lh)]);
+    for (const s of shapes) board.holes.push(new THREE.Path(s.getPoints().slice().reverse()));
+    parts.push(extrude([board], thickness - depth, depth));
+    // islands inside letters (e.g. the middle of an "O") stay at full height
+    for (const s of shapes) for (const h of s.holes) parts.push(extrude([new THREE.Shape(h.getPoints())], thickness - depth, depth));
+  } else {
+    parts.push(extrude([new THREE.Shape([new THREE.Vector2(0, 0), new THREE.Vector2(W, 0), new THREE.Vector2(W, Lh), new THREE.Vector2(0, Lh)])], 0, thickness - depth));
+    parts.push(extrude(shapes, thickness - depth, depth));
+  }
+  return mergeGeometries(parts.map(g => { const n = g.index ? g.toNonIndexed() : g; for (const k of Object.keys(n.attributes)) if (k !== 'position') n.deleteAttribute(k); return n; }));
+}
+async function readDrawing(file) {
+  const text = await file.text();
+  const ext = file.name.split('.').pop().toLowerCase();
+  return ext === 'svg' ? parseSVG(text) : parseDXF(text);
+}
+function drawPreview(canvas, closed, open) {
+  const ctx = canvas.getContext('2d'), W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  const all = [...closed, ...open].flatMap(l => l.pts);
+  if (!all.length) return;
+  const xs = all.map(p => p[0]), ys = all.map(p => p[1]);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const s = Math.min((W - 20) / Math.max(1e-9, x1 - x0), (H - 20) / Math.max(1e-9, y1 - y0));
+  const T = p => [10 + (p[0] - x0) * s, H - 10 - (p[1] - y0) * s];
+  const css = getComputedStyle(document.documentElement);
+  const line = (l, color, close) => { ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.beginPath(); l.pts.forEach((p, i) => { const q = T(p); i ? ctx.lineTo(...q) : ctx.moveTo(...q); }); if (close) ctx.closePath(); ctx.stroke(); };
+  closed.forEach(l => line(l, css.getPropertyValue('--accent').trim() || '#4aa3d8', true));
+  open.forEach(l => { line(l, '#ff453a', false); const a = T(l.pts[0]), b = T(l.pts[l.pts.length - 1]); ctx.fillStyle = '#ff453a'; for (const q of [a, b]) { ctx.beginPath(); ctx.arc(q[0], q[1], 3, 0, 7); ctx.fill(); } });
+}
+async function openImport2D(file, preset = {}) {
+  const parsed = await readDrawing(file);
+  const isSvg = file.name.toLowerCase().endsWith('.svg');
+  let unit = parsed.svgScale ? 'svg' : parsed.units || (isSvg ? 'px96' : 'mm');
+  const scaleOf = u => ({ mm: 1, cm: 10, m: 1000, inch: 25.4, px96: 25.4 / 96, px72: 25.4 / 72, svg: parsed.svgScale || 25.4 / 96 }[u]);
+  const dlg = modal({
+    title: `Import drawing — ${esc(file.name)}`, iconName: 'upload',
+    body: `<div class="cols"><div>
+        <canvas id="d2Prev" width="420" height="300" class="d2-canvas"></canvas>
+        <div id="d2Info" class="box"></div></div><div>
+      <div class="fields">
+        <label>Units in the file<small>${parsed.units || parsed.svgScale ? 'Detected from the file' : 'Not stored in the file — check the size'}</small></label>
+        <select id="d2U">${[['svg', 'From the SVG (width/viewBox)'], ['mm', 'Millimetres'], ['cm', 'Centimetres'], ['inch', 'Inches'], ['px96', 'Pixels at 96 dpi (Inkscape, Illustrator CC)'], ['px72', 'Pixels at 72 dpi (older Illustrator)'], ['m', 'Metres']].filter(([k]) => k !== 'svg' || parsed.svgScale).map(([k, n]) => `<option value="${k}" ${k === unit ? 'selected' : ''}>${n}</option>`).join('')}</select>
+        <label>Close gaps up to<small>Joins lines whose ends almost touch</small></label><div class="unit"><input id="d2Tol" value="0.2" /><span>mm</span></div>
+        <label>Scale to width (optional)</label><div class="unit"><input id="d2W" placeholder="keep" /><span>mm</span></div>
+        <label>Make</label><select id="d2Mode"><option value="cutout">Cut-out parts (shapes cut from a board)</option><option value="pockets">Pockets / engraving in a board</option><option value="raised">Raised shapes on a board</option></select>
+        <label>Board thickness</label><div class="unit"><input id="d2T" value="${preset.thickness ?? 12}" /><span>mm</span></div>
+        <label>Pocket / raise depth</label><div class="unit"><input id="d2D" value="${preset.depth ?? 3}" /><span>mm</span></div>
+        <label>Board margin around design</label><div class="unit"><input id="d2M" value="${preset.margin ?? 10}" /><span>mm</span></div>
+        <label>Mirror (flip left-right)</label><input type="checkbox" id="d2Mir" ${preset.mirror ? 'checked' : ''} />
+      </div></div></div>`,
+    foot: '<button id="d2No">Cancel</button><button class="primary" id="d2Ok">Import</button>',
+  });
+  if (preset.mode) dlg.querySelector('#d2Mode').value = preset.mode;
+  let cur = null;
+  const update = () => {
+    unit = dlg.querySelector('#d2U').value;
+    let s = scaleOf(unit);
+    const tol = Number(dlg.querySelector('#d2Tol').value) || 0;
+    const scaled = parsed.polys.map(p => ({ ...p, pts: p.pts.map(q => [q[0] * s, q[1] * s]) }));
+    let { closed, open } = joinPolys(scaled, tol);
+    const xs = closed.concat(open).flatMap(l => l.pts.map(p => p[0])), ys = closed.concat(open).flatMap(l => l.pts.map(p => p[1]));
+    let w = Math.max(...xs) - Math.min(...xs), h = Math.max(...ys) - Math.min(...ys);
+    const want = Number(dlg.querySelector('#d2W').value);
+    if (want > 0 && w > 0) { const k = want / w; closed = closed.map(l => ({ ...l, pts: l.pts.map(p => [p[0] * k, p[1] * k]) })); open = open.map(l => ({ ...l, pts: l.pts.map(p => [p[0] * k, p[1] * k]) })); w *= k; h *= k; }
+    drawPreview(dlg.querySelector('#d2Prev'), closed, open);
+    const sane = w > 0.5 && w < 3000;
+    dlg.querySelector('#d2Info').innerHTML = `<div class="stat"><span>Size</span><b>${w.toFixed(1)} × ${h.toFixed(1)} mm</b></div>
+      <div class="stat"><span>Closed shapes</span><span>${closed.length}</span></div>
+      <div class="stat"><span>Open lines</span><span class="${open.length ? 'bad-txt' : ''}">${open.length}${open.length ? ' (shown in red — can’t be cut as shapes)' : ''}</span></div>
+      ${!sane ? '<div class="warn-line">That size looks wrong — try a different unit setting.</div>' : ''}${open.length ? '<div class="warn-line">Raise “Close gaps up to” to join nearly-touching ends, or fix the drawing.</div>' : ''}`;
+    cur = { closed, open };
+  };
+  dlg.querySelectorAll('input, select').forEach(el => el.addEventListener('input', update));
+  update();
+  dlg.querySelector('#d2No').onclick = closeModal;
+  return new Promise(resolve => {
+    dlg.querySelector('#d2Ok').onclick = async () => {
+      if (!cur.closed.length) return toast('No closed shapes to import', 'warn');
+      const opts = { mode: dlg.querySelector('#d2Mode').value, thickness: +dlg.querySelector('#d2T').value, depth: +dlg.querySelector('#d2D').value, margin: +dlg.querySelector('#d2M').value, mirror: dlg.querySelector('#d2Mir').checked };
+      const geo = buildFrom2D(cur.closed, opts);
+      closeModal();
+      if (preset.returnGeometry) return resolve({ geo, opts, loops: cur.closed });
+      const name = file.name.replace(/\.[^.]+$/, '');
+      await loadPartFile(new File([geometryToSTL(geo)], `${name}.stl`), { units: 'mm' });
+      state.stock = { ...state.stock, mode: 'offset', side: opts.mode === 'cutout' ? 6 : 0, top: 0, bottom: 0 };
+      setupChanged();
+      toast(`Imported ${cur.closed.length} shapes from ${file.name}`, 'ok');
+      resolve(true);
+    };
+  });
+}
+
+// ------------------------------------------------------------------ V-carve inlay wizard
+async function openInlayWizard() {
+  const dlg = modal({
+    title: 'Inlay wizard', iconName: 'engrave', narrow: true,
+    body: `<p class="muted-p">Makes a matched pair from one drawing: the <b>pocket</b> carved into the base board, and the <b>plug</b> carved (mirrored) from a second board. Glue the plug in upside-down and plane it flush.</p>
+      <div class="fields">
+        <label>V-bit</label><select id="iBit">${state.tools.filter(t => ['vbit', 'chamfer'].includes(t.type)).map(t => `<option value="${t.id}">${esc(toolLabel(t))} ${esc(t.name || '')}</option>`).join('') || '<option value="">(a 60° V-bit will be added)</option>'}</select>
+        <label>Pocket depth<small>Base board</small></label><div class="unit"><input id="iPd" value="5" /><span>mm</span></div>
+        <label>Plug start depth</label><div class="unit"><input id="iSd" value="2.5" /><span>mm</span></div>
+        <label>Plug flat depth</label><div class="unit"><input id="iFd" value="3" /><span>mm</span></div>
+        <label>Base board thickness</label><div class="unit"><input id="iBt" value="19" /><span>mm</span></div>
+        <label>Plug board thickness</label><div class="unit"><input id="iPt" value="10" /><span>mm</span></div>
+      </div><div id="iMsg"></div>`,
+    foot: '<button id="iNo">Cancel</button><button class="primary" id="iOk">Choose drawing (SVG / DXF)…</button>',
+  });
+  const check = () => {
+    const pd = +dlg.querySelector('#iPd').value, sd = +dlg.querySelector('#iSd').value, fd = +dlg.querySelector('#iFd').value;
+    const gap = pd - fd;
+    const msgs = [];
+    if (gap < 0.2) msgs.push('<div class="err-line">The plug’s flat depth must be at least 0.2 mm less than the pocket depth, or the plug bottoms out with no glue gap.</div>');
+    else msgs.push(`<div class="stat"><span>Glue gap at the bottom</span><b>${gap.toFixed(2)} mm</b></div>`);
+    if (sd + fd > (+dlg.querySelector('#iPt').value)) msgs.push('<div class="err-line">The plug board is thinner than start depth + flat depth.</div>');
+    dlg.querySelector('#iMsg').innerHTML = msgs.join('');
+    return gap >= 0.2;
+  };
+  dlg.querySelectorAll('input').forEach(i => i.oninput = check); check();
+  dlg.querySelector('#iNo').onclick = closeModal;
+  dlg.querySelector('#iOk').onclick = () => {
+    if (!check()) return;
+    const v = { bit: dlg.querySelector('#iBit').value, pd: +dlg.querySelector('#iPd').value, sd: +dlg.querySelector('#iSd').value, fd: +dlg.querySelector('#iFd').value, bt: +dlg.querySelector('#iBt').value, pt: +dlg.querySelector('#iPt').value };
+    closeModal();
+    pickFile('.svg,.dxf', async f => {
+      const bit = toolById(v.bit) || ensureTool({ type: 'vbit', diameter: 12.7, angle: 60, name: '60° V-bit (inlay)' });
+      const base = await openImport2D(f, { mode: 'pockets', thickness: v.bt, depth: v.pd, margin: 10, returnGeometry: true });
+      if (!base) return;
+      const name = f.name.replace(/\.[^.]+$/, '');
+      const plugGeo = buildFrom2D(base.loops, { mode: 'raised', thickness: v.pt, depth: v.sd + v.fd, margin: 10, mirror: true });
+      await createProjectFromGeometry(`${name} – inlay plug`, plugGeo, {
+        stock: { ...DEFAULT_STOCK(), side: 0, top: 0, bottom: 0 },
+        ops: [opInit('vcarve', bit.id, { region: 'around raised shapes (plug)', startDepth: v.sd, flatDepth: v.fd, margin: 4 }, 'Inlay plug V-carve')],
+      });
+      await createProjectFromGeometry(`${name} – inlay pocket`, base.geo, {
+        stock: { ...DEFAULT_STOCK(), side: 0, top: 0, bottom: 0 },
+        ops: [opInit('vcarve', bit.id, { region: 'recessed shapes', flatDepth: v.pd }, 'Inlay pocket V-carve')],
+      });
+      modal({ title: 'Inlay ready', iconName: 'check', narrow: true,
+        body: `<ol class="steps"><li><b>${esc(name)} – inlay pocket</b>: carve the base board (V-carve to ${v.pd} mm).</li><li><b>${esc(name)} – inlay plug</b>: carve the plug board (mirrored, start ${v.sd} mm, flat ${v.fd} mm).</li><li>Glue the plug face-down into the pocket, clamp, let it dry, then cut or plane off the plug board until it’s flush.</li></ol><p class="muted-p">Glue gap: ${(v.pd - v.fd).toFixed(2)} mm. Use the same V-bit for both.</p>`,
+        foot: '<button class="primary" onclick="document.getElementById(\'mClose\').click()">OK</button>' });
+    });
+  };
+}
+
+// ------------------------------------------------------------------ "how did that cut go?"
+function openRateCut(op) {
+  const tool = toolById(op.toolId); if (!tool) return;
+  const key = cutKey(tool);
+  const opts = [
+    ['great', '✅ Great', 'Clean cut, good sound'],
+    ['chatter', '〰️ Chatter / vibration', 'Screeching or a rough, wavy finish'],
+    ['burn', '🔥 Burning / melting', 'Scorch marks, melted plastic, dust instead of chips'],
+    ['slow', '🐢 Too timid / slow', 'Easy cut, machine could do more'],
+    ['broke', '💥 Broke the bit', 'Snapped or badly chipped'],
+  ];
+  const dlg = modal({
+    title: `How did “${esc(op.name)}” cut?`, iconName: 'tools', narrow: true,
+    body: `<p class="muted-p">${esc(toolLabel(tool))} in ${esc(state.material)}. Your answer adjusts the feeds &amp; speeds for this bit + material from now on.</p><div class="rate-grid">${opts.map(([k, t, d]) => `<button class="rate" data-r="${k}"><b>${t}</b><small>${d}</small></button>`).join('')}</div>`,
+  });
+  dlg.querySelectorAll('[data-r]').forEach(b => b.onclick = () => {
+    const l = state.cutLog[key] || { feed: 1, rpm: 1, n: 0 };
+    const adj = { great: [1, 1], chatter: [0.85, 0.9], burn: [1.15, 0.9], slow: [1.12, 1], broke: [0.7, 1] }[b.dataset.r];
+    l.feed = Math.min(2, Math.max(0.3, l.feed * adj[0])); l.rpm = Math.min(1.5, Math.max(0.5, l.rpm * adj[1])); l.n++;
+    state.cutLog[key] = l; persistSoon();
+    closeModal();
+    const same = state.ops.filter(o => { const t = toolById(o.toolId); return t && cutKey(t) === key; });
+    for (const o of same) o.feeds = { ...feedsFor(o.type, toolById(o.toolId)), coolant: o.feeds?.coolant || 'off' };
+    renderProps();
+    toast(b.dataset.r === 'great' ? 'Noted — keeping these settings' : `Adjusted feeds for ${same.length} operation(s) using this bit`, 'ok');
+    if (b.dataset.r !== 'great' && same.length) for (const o of same) invalidate(o);
+  });
+}
+
+// ------------------------------------------------------------------ G-code check before saving
+function checkGcode(code, postKey) {
+  const lim = state.machine.limits, issues = [];
+  const P = POSTS[postKey] || {};
+  const grblish = ['grbl', 'grblHAL', 'marlin'].includes(postKey);
+  const lines = code.split('\n');
+  let spindleOn = false, units = false, absolute = false, maxF = 0, maxS = 0, cutBeforeSpindle = 0, longLines = 0;
+  const unsupported = new Set();
+  for (const raw of lines) {
+    const ln = raw.replace(/\(.*?\)/g, '').replace(/;.*/, '').trim().toUpperCase();
+    if (!ln) continue;
+    if (ln.length > 80 && postKey === 'grbl') longLines++;
+    if (/\bG2[01]\b/.test(ln)) units = true;
+    if (/\bG90\b/.test(ln)) absolute = true;
+    if (/\bM[34]\b/.test(ln)) spindleOn = true;
+    if (/\bM5\b/.test(ln)) spindleOn = false;
+    if (/\bG1\b/.test(ln) && !spindleOn) cutBeforeSpindle++;
+    const f = /F([\d.]+)/.exec(ln); if (f) maxF = Math.max(maxF, +f[1]);
+    const s = /S([\d.]+)/.exec(ln); if (s) maxS = Math.max(maxS, +s[1]);
+    if (postKey === 'grbl') { if (/\bM6\b/.test(ln)) unsupported.add('M6 (tool change)'); if (/\bG43\b/.test(ln)) unsupported.add('G43'); if (/\bG8[1-3]\b/.test(ln)) unsupported.add('drilling cycles G81–G83'); if (/^O\d/.test(ln)) unsupported.add('O program numbers'); if (/^%/.test(ln)) unsupported.add('% lines'); }
+  }
+  const inch = /\bG20\b/.test(code), k = inch ? 25.4 : 1;
+  if (!units) issues.push(['bad', 'No units command (G20/G21) — the machine could read mm as inches.']);
+  if (!absolute) issues.push(['bad', 'No G90 (absolute positioning).']);
+  if (cutBeforeSpindle) issues.push(['bad', `${cutBeforeSpindle} cutting move(s) happen before the spindle is turned on.`]);
+  if (unsupported.size) issues.push(['bad', `GRBL doesn’t understand: ${[...unsupported].join(', ')}. Switch the post to grblHAL or change the tool-change mode.`]);
+  if (longLines) issues.push(['warn', `${longLines} line(s) are longer than GRBL’s 80-character limit.`]);
+  if (lim.maxFeedXY && maxF * k > lim.maxFeedXY * 1.001) issues.push(['bad', `Feed F${maxF} is above your machine’s max ${lim.maxFeedXY} mm/min.`]);
+  if (lim.maxRPM && maxS > lim.maxRPM) issues.push(['bad', `Spindle S${maxS} is above your max ${lim.maxRPM} rpm.`]);
+  const env = $('#envCheck').textContent;
+  if (/Outside/.test(env)) issues.push(['warn', env.replace(/^✗\s*/, '') + ' — check your zero point and stock position.']);
+  if (P.toolChange === 'pause' && state.settings.toolChange === 'm6') issues.push(['warn', 'This post can’t do automatic tool changes; it will pause instead.']);
+  if (!issues.length) issues.push(['ok', `Looks good for ${P.name || postKey}: units, positioning, spindle, feeds and speeds are all within your machine’s limits.`]);
+  return issues;
+}
+
+// ------------------------------------------------------------------ resume from here
+function resumeFromSim() {
+  if (!sim) return;
+  const { tl } = sim;
+  const idx = Math.min(tl.indexAt(sim.t), tl.segs.length - 1);
+  const s = tl.segs[idx];
+  const e = tl.entries[s.ei];
+  const sb = stockBox(), safe = sb.zmax + 10;
+  const startPt = s.a || [e.moves[s.i + 1], e.moves[s.i + 2], e.moves[s.i + 3]];
+  const rest = e.moves.slice(s.i);
+  const lead = new Float32Array([0, startPt[0], startPt[1], safe, 0, startPt[0], startPt[1], Math.max(startPt[2], sb.zmax) + 2, 2, startPt[0], startPt[1], startPt[2]]);
+  const first = new Float32Array(lead.length + rest.length); first.set(lead); first.set(rest, lead.length);
+  const entries = [{ op: e.op, tool: e.tool, moves: first }, ...tl.entries.slice(s.ei + 1).map(x => ({ op: x.op, tool: x.tool, moves: x.moves }))];
+  const dlg = modal({
+    title: 'Resume from here', iconName: 'simulate', narrow: true,
+    body: `<p class="muted-p">Writes a G-code file that starts at <b>${fmtTime(sim.t)}</b> into the job — in <b>${esc(e.op.name)}</b> (${esc(toolLabel(e.tool))}) at X${startPt[0].toFixed(2)} Y${startPt[1].toFixed(2)} Z${startPt[2].toFixed(2)}, then carries on with the rest of the program.</p>
+      <ol class="steps"><li>Load <b>T${e.tool.number}</b> and make sure X/Y/Z zero are the same as before.</li><li>The file goes up to a safe height, moves over the restart point, turns the spindle on, then plunges slowly into the cut.</li><li>Tip: scrub the simulation back a little before the point where things went wrong.</li></ol>`,
+    foot: '<button id="rsNo">Cancel</button><button class="primary" id="rsOk">Save restart file</button>',
+  });
+  dlg.querySelector('#rsNo').onclick = closeModal;
+  dlg.querySelector('#rsOk').onclick = () => {
+    const code = postProcess(entries, { ...state.post, wcs: wcsPoint(), safeZ: safe, forceFirstToolChange: false });
+    downloadBlob(new Blob([code], { type: 'text/plain' }), `${(state.post.programName || 'program').replace(/[^\w.-]+/g, '_')}_resume_${fmtTime(sim.t).replace(/:/g, '-')}.nc`);
+    closeModal(); toast('Restart file saved', 'ok');
+  };
+}
+
+// ------------------------------------------------------------------ simulation report
+function showSimReport(rep) {
+  const items = [];
+  for (const [opId, g] of rep.gouges) items.push({ op: opById(opId), kind: 'bad', text: `Cuts into the part in ${g.cells} spot(s), up to ${g.depth.toFixed(2)} mm deep, near X${g.x.toFixed(1)} Y${g.y.toFixed(1)}.`, fix: `The simulation shows this operation cutting up to ${g.depth.toFixed(2)} mm into the finished part near X${g.x.toFixed(1)} Y${g.y.toFixed(1)}. Change it so it leaves the part intact.`, t: g.t });
+  for (const c of rep.clamps) items.push({ op: opById(c.opId), kind: 'bad', text: `Tool hits “${c.name}” at ${fmtTime(c.t)} (X${c.x.toFixed(1)} Y${c.y.toFixed(1)} Z${c.z.toFixed(1)}).`, fix: `The tool collides with the clamp/keep-out zone "${c.name}" at X${c.x.toFixed(1)} Y${c.y.toFixed(1)}. Change the operation so it stays clear.`, t: c.t });
+  for (const h of rep.holder) items.push({ op: opById(h.opId), kind: 'warn', text: `Material is deeper than the cutting length (${h.depth.toFixed(1)} mm vs ${h.flute} mm flutes) at ${fmtTime(h.t)} — the shank or holder would rub. Use a longer bit or cut less deep.`, fix: `The bit's flutes (${h.flute} mm) are shorter than the material depth (${h.depth.toFixed(1)} mm) at ${fmtTime(h.t)}; the shank/holder would rub. Pick a longer tool or reduce the depth.`, t: h.t });
+  if (!items.length) { toast('Simulation complete — no problems found', 'ok'); return; }
+  const dlg = modal({
+    title: `Simulation found ${items.length} problem${items.length > 1 ? 's' : ''}`, iconName: 'warn', narrow: true,
+    body: items.map((it, i) => `<div class="plan-op"><div style="flex:1"><b class="${it.kind === 'bad' ? 'bad-txt' : 'warn-txt'}">${esc(it.op?.name || 'Operation')}</b><small>${esc(it.text)}</small></div><div style="display:flex;flex-direction:column;gap:4px"><button data-show="${i}">Show</button>${it.op ? `<button class="primary" data-fix="${i}">${icon('ai', 13)}Ask AI to fix</button>` : ''}</div></div>`).join('') + '<p class="muted-p">Red spots on the simulated stock mark where it cut too deep. Small marks along sharp edges can be grid noise.</p>',
+  });
+  dlg.querySelectorAll('[data-show]').forEach(b => b.onclick = () => { const it = items[+b.dataset.show]; closeModal(); if (sim && it.t != null) { sim.playing = false; sim.t = it.t; advanceSim(sim.t); } });
+  dlg.querySelectorAll('[data-fix]').forEach(b => b.onclick = async () => { const it = items[+b.dataset.fix]; closeModal(); stopSim(); await aiFixIssue(it.op, it.fix); });
+}
+async function aiFixIssue(op, problem) {
+  const panel = new TaskPanel(`Datum CAM is fixing “${op.name}”`);
+  try {
+    const r = await runAI(panel, { kind: 'fix', prompt: fixPrompt({ op: { id: op.id, type: op.type, name: op.name, toolId: op.toolId, tool: toolById(op.toolId), params: op.params, feeds: op.feeds }, problem, context: chatContext() }) });
+    const j = r.json; if (!j) throw new Error('AI did not return JSON');
+    const { touched } = applyActions(j.actions || [], { generate: false });
+    for (const t of touched) await generateOp(t, { noFix: true });
+    panel.finish(j.reply || 'Updated', [['Simulate again', () => startSim(state.ops.includes(op) ? [op] : undefined), true]]);
+  } catch (e) { panel.close(); if (!e.cancelled) toast('Fix failed: ' + e.message, 'err'); }
+}
+
+// ------------------------------------------------------------------ keyboard shortcuts
+const SHORTCUTS = [
+  ['G', 'Generate all toolpaths'], ['S', 'Simulate all'], ['P', 'Post (save G-code)'], ['A', 'AI toolpaths'],
+  ['Ctrl + S', 'Save project to a file'], ['Ctrl + N', 'New project'], ['Ctrl + Tab', 'Next project'], ['Ctrl + ,', 'Settings'],
+  ['↑ / ↓', 'Previous / next operation'], ['Ctrl + D', 'Duplicate operation'], ['Delete', 'Delete operation'],
+  ['1 2 3 4', 'Top / Front / Right / Iso view'], ['F', 'Fit view'], ['Space', 'Play / pause simulation'], ['Esc', 'Close / cancel'], ['?', 'Show shortcuts'],
+];
+function showShortcuts() {
+  modal({ title: 'Keyboard shortcuts', iconName: 'gear', narrow: true, body: SHORTCUTS.map(([k, d]) => `<div class="stat"><span>${esc(d)}</span><kbd>${esc(k)}</kbd></div>`).join('') });
+}
+document.addEventListener('keydown', e => {
+  if (e.target.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+  if (!$('#modalBack').classList.contains('hidden') || document.querySelector('.aitask')) return;
+  const k = e.key.toLowerCase();
+  if (e.ctrlKey && k === 's') { e.preventDefault(); $('#btnSaveProject').click(); }
+  else if (e.ctrlKey && k === 'n') { e.preventDefault(); newProject(); }
+  else if (e.ctrlKey && k === 'tab') { e.preventDefault(); const i = projects.list.findIndex(p => p.id === projects.active); switchProject(projects.list[(i + (e.shiftKey ? -1 : 1) + projects.list.length) % projects.list.length].id); }
+  else if (e.ctrlKey && k === ',') { e.preventDefault(); openSettings(); }
+  else if (e.ctrlKey && k === 'd') { e.preventDefault(); const op = opById(state.selected); if (op) { const c = { ...structuredClone({ ...op, moves: null, stats: null }), id: uid(), name: op.name + ' (copy)', status: 'pending' }; state.ops.splice(state.ops.indexOf(op) + 1, 0, c); select(c.id); generateOp(c); } }
+  else if (e.ctrlKey || e.altKey) return;
+  else if (k === 'g') generateAll();
+  else if (k === 's') startSim();
+  else if (k === 'p') openPostDialog();
+  else if (k === 'a') openPlanDialog();
+  else if (k === '?') showShortcuts();
+  else if (k === '1') viewer.view('top'); else if (k === '2') viewer.view('front'); else if (k === '3') viewer.view('right'); else if (k === '4') viewer.view('iso');
+  else if (k === 'arrowdown' || k === 'arrowup') {
+    e.preventDefault();
+    const i = state.ops.findIndex(o => o.id === state.selected);
+    const n = Math.max(0, Math.min(state.ops.length - 1, i + (k === 'arrowdown' ? 1 : -1)));
+    if (state.ops[n]) select(state.ops[n].id);
+  }
+});
 
 // ------------------------------------------------------------------ boot
 buildRibbon();

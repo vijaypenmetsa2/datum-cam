@@ -44,10 +44,27 @@ export function postProcess(entries, opts) {
     const f = op.feeds || {};
     if (lastTool !== tool.number) {
       out('M5');
+      // tool-change mode: 'm6' (controller handles it), 'pause' (M0, re-zero by hand),
+      // 'probe' (M0, then measure the new tool with a touch plate). Default follows the post.
+      const mode = opts.toolChange === 'probe' ? 'probe' : opts.toolChange === 'pause' ? 'pause' : opts.toolChange === 'm6' && P.toolChange === 'M6' ? 'm6' : (P.toolChange === 'M6' ? 'm6' : 'pause');
       if (lastTool !== null || opts.forceFirstToolChange) {
-        if (P.toolChange === 'M6') { out(`T${tool.number} M6`); if (P.toolLength) out(`G43 H${tool.number}`); }
-        else { lines.push(cmt(`TOOL CHANGE: load T${tool.number} ${tool.name || ''}, re-zero Z, then press Resume`)); out('M0'); }
-      } else if (P.toolChange === 'M6') { out(`T${tool.number} M6`); if (P.toolLength) out(`G43 H${tool.number}`); }
+        if (mode === 'm6') { out(`T${tool.number} M6`); if (P.toolLength) out(`G43 H${tool.number}`); }
+        else if (mode === 'probe') {
+          const pr = { x: 0, y: 0, plate: 15, feed: 100, depth: 30, ...(opts.probe || {}) };
+          const probeCmd = ['mach', 'uccnc', 'fanuc', 'haas'].includes(opts.post) ? 'G31' : 'G38.2';
+          out(`G0 Z${fmt((opts.safeZ ?? 10) * k - wcs[2] * k, dec)}`);
+          out(`G0 X${fmt(pr.x * k, dec)} Y${fmt(pr.y * k, dec)}`);
+          lines.push(cmt(`TOOL CHANGE: load T${tool.number} ${tool.name || ''}, put the touch plate under the bit, then press Resume`));
+          out('M0');
+          out('G91');
+          out(`${probeCmd} Z-${fmt(pr.depth * k, dec)} F${fmt(pr.feed * k, inch ? 2 : 0)}`);
+          out('G90');
+          out(`G10 L20 P1 Z${fmt(pr.plate * k, dec)}`);
+          out(`G0 Z${fmt((pr.plate + 10) * k, dec)}`);
+          lines.push(cmt('Remove the touch plate, then press Resume'));
+          out('M0');
+        } else { lines.push(cmt(`TOOL CHANGE: load T${tool.number} ${tool.name || ''}, re-zero Z, then press Resume`)); out('M0'); }
+      } else if (mode === 'm6') { out(`T${tool.number} M6`); if (P.toolLength) out(`G43 H${tool.number}`); }
       else lines.push(cmt(`Load T${tool.number} ${tool.name || ''}`));
       lastTool = tool.number;
       cur = { x: null, y: null, z: null, f: null, g: null };
@@ -86,22 +103,58 @@ export function postProcess(entries, opts) {
   return lines.join('\n') + '\n';
 }
 
-// Cycle time estimate in seconds.
-export function estimateTime(moves, feeds, rapid = 5000) {
-  let t = 0, px = null, py, pz, cut = 0;
+// Cycle time estimate in seconds, using the machine's real acceleration like a GRBL planner:
+// each corner limits the speed (junction deviation), and every move accelerates / decelerates.
+// dyn = { accel: {x,y,z} mm/s², junction: mm, factor: calibration multiplier }
+export function estimateTime(moves, feeds, rapid = 5000, dyn = {}) {
+  const ax = dyn.accel?.x || 500, ay = dyn.accel?.y || 500, az = dyn.accel?.z || 200;
+  const jd = dyn.junction ?? 0.01;
+  const segs = [];
+  let px = null, py, pz, cut = 0, dwell = 0;
   for (let i = 0; i < moves.length; i += 4) {
     const ty = moves[i];
-    if (ty === 4) { t += moves[i + 1]; continue; }
+    if (ty === 4) { dwell += moves[i + 1]; continue; }
     const x = moves[i + 1], y = moves[i + 2], z = moves[i + 3];
     if (px !== null) {
-      const L = Math.hypot(x - px, y - py, z - pz);
-      const f = ty === 0 ? rapid : ty === 1 ? feeds.feed : ty === 2 ? feeds.plunge : (feeds.ramp || feeds.feed);
-      t += L / Math.max(1, f || 1000) * 60;
-      if (ty) cut += L;
+      const dx = x - px, dy = y - py, dz = z - pz, L = Math.hypot(dx, dy, dz);
+      if (L > 1e-6) {
+        const f = ty === 0 ? rapid : ty === 1 ? feeds.feed : ty === 2 ? feeds.plunge : (feeds.ramp || feeds.feed);
+        const ux = dx / L, uy = dy / L, uz = dz / L;
+        // acceleration limited by the slowest axis taking part in the move
+        const a = Math.min(Math.abs(ux) > 1e-9 ? ax / Math.abs(ux) : Infinity, Math.abs(uy) > 1e-9 ? ay / Math.abs(uy) : Infinity, Math.abs(uz) > 1e-9 ? az / Math.abs(uz) : Infinity);
+        segs.push({ L, v: Math.max(1, f || 1000) / 60, a, ux, uy, uz });
+        if (ty) cut += L;
+      }
     }
     px = x; py = y; pz = z;
   }
-  return { seconds: t, cutLength: cut };
+  const n = segs.length;
+  if (!n) return { seconds: dwell, cutLength: 0 };
+  // max speed at each junction (start of segment i)
+  const vj = new Float64Array(n + 1);
+  for (let i = 1; i < n; i++) {
+    const p = segs[i - 1], q = segs[i];
+    const cos = -(p.ux * q.ux + p.uy * q.uy + p.uz * q.uz); // GRBL convention
+    let v;
+    if (cos > 0.999999) v = 0;                       // full reversal
+    else if (cos < -0.999999) v = Infinity;          // straight line
+    else { const s = Math.sqrt(0.5 * (1 - cos)); v = Math.sqrt(Math.min(p.a, q.a) * jd * s / (1 - s)); }
+    vj[i] = Math.min(v, p.v, q.v);
+  }
+  // backward then forward pass: reachable speeds given acceleration over each segment
+  for (let i = n - 1; i >= 0; i--) vj[i] = Math.min(vj[i], Math.sqrt(vj[i + 1] ** 2 + 2 * segs[i].a * segs[i].L));
+  for (let i = 0; i < n; i++) vj[i + 1] = Math.min(vj[i + 1], Math.sqrt(vj[i] ** 2 + 2 * segs[i].a * segs[i].L));
+  let t = 0;
+  for (let i = 0; i < n; i++) {
+    const { L, v, a } = segs[i], v0 = vj[i], v1 = vj[i + 1];
+    const d0 = Math.max(0, (v * v - v0 * v0) / (2 * a)), d1 = Math.max(0, (v * v - v1 * v1) / (2 * a));
+    if (d0 + d1 <= L) t += (v - v0) / a + (v - v1) / a + (L - d0 - d1) / v;
+    else {
+      const vp = Math.sqrt(Math.max(0, (2 * a * L + v0 * v0 + v1 * v1) / 2)); // triangle profile
+      t += Math.max(0, vp - v0) / a + Math.max(0, vp - v1) / a;
+    }
+  }
+  return { seconds: (t + dwell) * (dyn.factor || 1), cutLength: cut };
 }
 
 export function bounds(moves) {

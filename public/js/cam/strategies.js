@@ -16,8 +16,13 @@ export function resolveParams(type, p, tool, m) {
   const num = v => (v === '' || v === null || v === undefined || v === 'auto' || Number.isNaN(Number(v))) ? null : Number(v);
   const autoSO = { face: 0.7, adaptive2d: 0.15, adaptive: 0.15, pocket2d: 0.45, pocket: 0.45, circular: 0.4, flat: 0.5, horizontal: 0.4, contour2d: 0.2 }[type] ?? (tool.type === 'ball' ? 0.08 : 0.1);
   const autoSD = { face: 1, adaptive2d: 1.5, adaptive: 1.5, pocket2d: 0.5, pocket: 0.5, circular: 0.5, contour2d: 0.5, slot: 0.3, trace: 1, engrave: 1 }[type] ?? 0.08;
-  q.stepover = num(p.stepover) ?? D * autoSO;
-  q.stepdown = num(p.stepdown) ?? D * autoSD;
+  // machine stiffness and "safe first cut" scale the automatic values (never the user's own numbers)
+  const stiff = { light: 0.5, hobby: 0.75, rigid: 1, mill: 1.25 }[m.rigidity] ?? 1;
+  const safe = m.safeMode ? 0.6 : 1;
+  const rough = ['adaptive', 'adaptive2d', 'pocket', 'pocket2d', 'face', 'contour2d', 'slot', 'circular'].includes(type);
+  q.stepover = num(p.stepover) ?? D * autoSO * (rough ? Math.sqrt(stiff) * safe : 1);
+  q.stepdown = num(p.stepdown) ?? D * autoSD * (rough ? stiff * safe : 1);
+  q.restOnly = !!p.restOnly;
   // ---- machine limits ----
   const maxDOC = Math.min(m.maxDOC ?? Infinity, (m.maxDOCxD ?? Infinity) * D);
   const maxWOC = Math.min(m.maxWOC ?? Infinity, (m.maxWOCxD ?? Infinity) * D);
@@ -104,12 +109,14 @@ function circleLoop(cx, cy, r, step, ccw = true) {
   return pts;
 }
 
-function clearing(ctx, mode, enclosedOnly) {
+function clearing(ctx, mode, enclosedOnly) { // eslint-disable-line prefer-const
   const { H, tool, q, stock, part, warn } = ctx;
   const R = tool.diameter / 2, so = q.stepover, g = H;
-  const Cl = clMap(H, tool, q.radialLeave);
+  const Cl = clMap(ctx.Hfix || H, tool, q.radialLeave);
   const top = q.top ?? stock.zmax;
   const bottom = q.bottom ?? part.zmin;
+  const rest = q.restOnly && ctx.remain;
+  if (rest) mode = 'pocket'; // leftover pockets are small: offset pattern from their edges
   let levels = levelsFrom(top, bottom, q.stepdown);
   if (q.flatDetect) {
     for (const f of flatLevels(H)) {
@@ -137,6 +144,14 @@ function clearing(ctx, mode, enclosedOnly) {
       const c = Cl.data[k];
       allowed[k] = inBound[k] && (c <= NEG || c + q.axialLeave <= z + 1e-6) ? 1 : 0;
       if (allowed[k]) any = true;
+    }
+    if (rest) {
+      // rest machining: only where material is still left at this level (from earlier operations)
+      const mat = new Uint8Array(nx * ny);
+      for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) mat[j * nx + i] = sample(ctx.remain, g.x0 + i * g.res, g.y0 + j * g.res) > z + 0.05 ? 1 : 0;
+      const dm = distanceTo(mat, nx, ny, g.res);
+      any = false;
+      for (let k = 0; k < allowed.length; k++) { if (dm[k] > R + so * 0.5) allowed[k] = 0; if (allowed[k]) any = true; }
     }
     if (enclosedOnly) {
       const { labels, count } = label(allowed, nx, ny);
@@ -273,14 +288,19 @@ function contour2d(ctx) {
   const offsets = [];
   for (let i = nFin - 1; i >= 0; i--) offsets.push(R + q.radialLeave + g.res * 0.71 + i * q.stepover);
   const loopsByOff = offsets.map(o => isoLoops(D, g, o, g.res * 3).map(c => orient(simplify(c.pts, q.tolerance * 0.5), fD, false, climb)));
-  const levels = levelsFrom(top, bottom + q.axialLeave, q.stepdown);
+  // onion skin: stop a thin layer above the bottom so parts stay attached; optional final pass removes it
+  const onion = Math.max(0, Number(q.onionSkin) || 0);
+  const levels = levelsFrom(top, bottom + q.axialLeave + onion, q.stepdown);
+  if (onion > 0 && q.finalThrough) levels.push(bottom + q.axialLeave);
   const tabTop = bottom + (Number(q.tabHeight) || 0);
+  const tabW = (Number(q.tabWidth) || 6) + 2 * R;
+  const picked = q.tabMode === 'picked' ? (q.tabPoints || []).map(p => [+p[0], +p[1]]) : null;
   const passes = [];
   let zPrev = top;
   for (const z of levels) {
     for (const loops of loopsByOff) for (const lp of loops) {
       let pts = with3(lp, z);
-      if (q.tabs && z < tabTop) pts = applyTabs(pts, Number(q.tabCount) || 4, (Number(q.tabWidth) || 6) + 2 * R, tabTop, g.res * 0.5);
+      if (q.tabs && z < tabTop) pts = applyTabs(pts, Number(q.tabCount) || 4, tabW, tabTop, g.res * 0.5, picked, ctx.fixtures, R);
       passes.push({ pts, closed: true, entry: 'ramp', zTop: zPrev });
     }
     zPrev = z;
@@ -298,10 +318,24 @@ function fillHoles(mask, nx, ny) {
   for (let k = 0; k < mask.length; k++) if (labels[k] >= 0 && !border[labels[k]]) mask[k] = 1;
 }
 
-function applyTabs(pts, n, width, zTab, step) {
+function applyTabs(pts, n, width, zTab, step, picked, fixtures = [], R = 0) {
   const loop = densify(pts, step, true);
   const L = polyLength([...loop, loop[0]]);
-  const centers = Array.from({ length: n }, (_, i) => L * (i + 0.5) / n);
+  const arc = [0];
+  for (let i = 1; i < loop.length; i++) arc.push(arc[i - 1] + Math.hypot(loop[i][0] - loop[i - 1][0], loop[i][1] - loop[i - 1][1]));
+  const at = s => loop[Math.max(0, arc.findIndex(a => a >= s % L))] || loop[0];
+  const inFixture = p => fixtures.some(f => p[0] > f.xmin - R - 3 && p[0] < f.xmax + R + 3 && p[1] > f.ymin - R - 3 && p[1] < f.ymax + R + 3);
+  let centers;
+  if (picked?.length) {
+    // tabs where the user clicked: nearest point on this outline
+    centers = picked.map(pp => { let bi = 0, bd = Infinity; loop.forEach((p, i) => { const d = Math.hypot(p[0] - pp[0], p[1] - pp[1]); if (d < bd) { bd = d; bi = i; } }); return bd < 15 ? arc[bi] : null; }).filter(c => c != null);
+  } else {
+    centers = Array.from({ length: n }, (_, i) => L * (i + 0.5) / n).map(c => {
+      // slide a tab along the outline until it is clear of clamps
+      for (let k = 0; k < 40; k++) { const t = c + (k % 2 ? 1 : -1) * Math.ceil(k / 2) * width; if (!inFixture(at((t + L) % L))) return (t + L) % L; }
+      return c;
+    });
+  }
   let s = 0;
   return loop.map((p, i) => {
     if (i) s += Math.hypot(p[0] - loop[i - 1][0], p[1] - loop[i - 1][1]);
@@ -788,6 +822,52 @@ function flatOps(ctx, full) {
   return { passes, cl: offsetGrid(Cl, q.axialLeave), stayDown: q.stayDown, ordered: full ? 'as-is' : 'nn' };
 }
 
+// ---------------------------------------------------------------- V-carve
+// Carves recessed shapes (or the area around raised shapes, for inlay plugs) with a V-bit:
+// depth follows the distance to the nearest edge, capped at a flat depth.
+function vcarve(ctx) {
+  const { H, tool, q, part } = ctx;
+  const g = H, { nx, ny } = g;
+  const half = ((tool.angle || 90) / 2) * Math.PI / 180, tanH = Math.tan(half);
+  const topZ = q.top ?? (flatLevels(H, 9)[0]?.z ?? part.zmax);
+  const start = Number(q.startDepth) || 0;
+  const flatDepth = Number(q.flatDepth) > 0 ? Number(q.flatDepth) : Infinity;
+  const outside = q.region === 'around raised shapes (plug)';
+  const region = new Uint8Array(nx * ny);
+  if (outside) {
+    // area below the top of raised shapes, within reach of them
+    const shapes = new Uint8Array(nx * ny);
+    for (let k = 0; k < region.length; k++) shapes[k] = H.data[k] >= topZ - 0.01 ? 1 : 0;
+    const d = distanceTo(shapes, nx, ny, g.res);
+    const reach = Math.min(flatDepth, 50) * tanH + (Number(q.margin) || 3);
+    for (let k = 0; k < region.length; k++) region[k] = !shapes[k] && d[k] <= reach ? 1 : 0;
+  } else {
+    // recessed shapes on the top face (lower than the top, surrounded by top)
+    for (let k = 0; k < region.length; k++) region[k] = H.data[k] > NEG && H.data[k] < topZ - 0.01 ? 1 : 0;
+    const { labels, count } = label(region, nx, ny);
+    const open = new Uint8Array(count);
+    for (let k = 0; k < region.length; k++) if (labels[k] >= 0) { const i = k % nx, j = (k / nx) | 0; if (i === 0 || j === 0 || i === nx - 1 || j === ny - 1) open[labels[k]] = 1; }
+    for (let k = 0; k < region.length; k++) if (labels[k] >= 0 && open[labels[k]]) region[k] = 0;
+  }
+  const D = distanceTo(region.map(v => (v ? 0 : 1)), nx, ny, g.res);
+  const fD = (x, y) => sampleArr(D, g, x, y);
+  const maxReach = flatDepth === Infinity ? Infinity : flatDepth * tanH;
+  let maxD = 0; for (let k = 0; k < D.length; k++) if (region[k] && D[k] > maxD) maxD = D[k];
+  const so = q.stepover;
+  const passes = [];
+  const zAt = (x, y) => topZ - start - Math.min(fD(x, y), maxReach) / tanH;
+  for (let d = Math.min(g.res * 0.5, maxD); d <= maxD + 1e-9; d += so) {
+    for (const c of isoLoops(D, g, d, g.res * 2)) {
+      const pts = densify(simplify(c.pts, 0.01), g.res, c.closed);
+      passes.push({ pts: simplify(pts.map(p => [p[0], p[1], zAt(p[0], p[1])]), q.tolerance || 0.01), closed: c.closed, entry: 'plunge', zTop: topZ });
+    }
+    if (d >= maxReach) break; // beyond the flat depth everything is a flat floor already covered by offsets
+  }
+  if (!passes.length) ctx.warn.push(outside ? 'No raised shapes found to carve around' : 'No recessed shapes found on the top face');
+  if (maxD > maxReach && flatDepth !== Infinity) ctx.warn.push('Wide areas are cut flat at the flat depth — consider clearing them with an end mill first');
+  return { passes, cl: null, stayDown: so * 2.5, ordered: 'nn' };
+}
+
 // ---------------------------------------------------------------- dispatcher
 export function runStrategy(type, ctx) {
   const { q, part, stock } = ctx;
@@ -830,6 +910,7 @@ export function runStrategy(type, ctx) {
     case 'spiral': { const fp = finishPrep(ctx); return { passes: spiral(ctx, fp), cl: fp.Cl, stayDown: q.stayDown, ordered: 'as-is' }; }
     case 'radial': { const fp = finishPrep(ctx); return { passes: radial(ctx, fp), cl: fp.Cl, stayDown: q.stayDown, ordered: 'as-is' }; }
     case 'morphedSpiral': { const fp = finishPrep(ctx); return { passes: morphedSpiral(ctx, fp), cl: fp.Cl, stayDown: q.stayDown, ordered: 'as-is' }; }
+    case 'vcarve': return vcarve(ctx);
     case 'project': {
       const fp = finishPrep({ ...ctx, q: { ...q, minSlope: 0, maxSlope: 90 } });
       return pathPasses(ctx, (x, y) => { const z = sample(fp.Cl, x, y); return (z > NEG ? z : stock.zmax) - (Number(q.depth) || 0); }, null);

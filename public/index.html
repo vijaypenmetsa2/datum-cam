@@ -22,6 +22,7 @@
       <button class="ghost" id="btnOpenProject" title="Open a saved project file">__folder__</button>
       <button class="ghost" id="btnSaveProject" title="Save this project to a file">__save__</button>
       <button class="ghost" id="btnTheme" title="Light / dark appearance">__sun__</button>
+      <button class="ghost" id="btnSettings" title="Settings (Ctrl+,)">__gear__</button>
       <div class="usage" id="usage" title="Subscription usage"></div>
       <div class="provider" id="providerSwitch">
         <button data-p="claude" class="on"><i class="dot" id="dotClaude"></i>Claude</button>
@@ -56,6 +57,7 @@
         <select id="simSpeed" title="Playback speed"><option value="1">1×</option><option value="5">5×</option><option value="20" selected>20×</option><option value="100">100×</option><option value="500">500×</option></select>
         <label class="chk"><input type="checkbox" id="simStock" checked /> Stock</label>
         <label class="chk"><input type="checkbox" id="simPaths" checked /> Paths</label>
+        <button id="simResume" title="Write a G-code file that restarts the job from this point">Resume from here</button>
         <button class="ghost" id="simClose" title="Exit simulation">__close__</button>
       </div>
       <div class="busy hidden" id="busy"><div class="spinner"></div><span id="busyText">Working…</span></div>
@@ -76,7 +78,7 @@
   <footer class="statusbar">
     <span class="tl-label">Operations</span>
     <button class="ghost tl-play" id="tlPlay" title="Simulate all operations">__simulate__</button>
-    <div class="timeline" id="timeline"></div>
+    <div class="tl-wrap"><button class="ghost tl-arrow" id="tlLeft" title="Scroll left">‹</button><div class="timeline" id="timeline"></div><button class="ghost tl-arrow" id="tlRight" title="Scroll right">›</button></div>
     <span id="status">Ready</span>
     <span class="spacer"></span>
     <span id="envCheck"></span>

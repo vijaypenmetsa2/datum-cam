@@ -22,6 +22,7 @@ const ramp = [
   { key: 'rampAngle', label: 'Ramp angle', unit: '°', tab: L, def: 3 },
   { key: 'stayDown', label: 'Keep tool down within', unit: 'mm', tab: L, def: 'auto' },
 ];
+const rest = { key: 'restOnly', label: 'Only cut leftover material', tab: P, type: 'bool', def: false, help: 'Rest machining: skips areas earlier operations already cleared' };
 const points = { key: 'path', label: 'Path points (pick in viewport)', tab: G, type: 'points', def: [] };
 const holeSel = [
   { key: 'holeSelect', label: 'Holes', tab: G, type: 'select', options: ['all detected', 'diameter range', 'picked points'], def: 'all detected' },
@@ -39,14 +40,18 @@ export const OPS = {
   face: { name: 'Face', group: '2D', icon: 'face', desc: 'Flatten the top of the stock', tools: ['flat', 'face'],
     params: [...heights, stepover('auto'), stepdown('auto'), { key: 'passExtension', label: 'Pass extension', unit: 'mm', tab: P, def: 2 }, ...leaves.slice(1), { key: 'angle', label: 'Pass direction', unit: '°', tab: P, def: 0 }, ...ramp] },
   adaptive2d: { name: '2D Adaptive', group: '2D', icon: 'adaptive', desc: 'Constant-engagement clearing to a single floor', tools: ['flat', 'bull'],
-    params: [...heights, stepover('auto'), stepdown('auto'), ...leaves, dir, { key: 'flatDetect', label: 'Flat area detection', tab: P, type: 'bool', def: true }, res, ...ramp] },
+    params: [...heights, stepover('auto'), stepdown('auto'), ...leaves, dir, { key: 'flatDetect', label: 'Flat area detection', tab: P, type: 'bool', def: true }, rest, res, ...ramp] },
   pocket2d: { name: '2D Pocket', group: '2D', icon: 'pocket', desc: 'Clear enclosed pockets', tools: ['flat', 'bull'],
-    params: [...heights, stepover('auto'), stepdown('auto'), ...leaves, dir, { key: 'finishPass', label: 'Finishing wall pass', tab: P, type: 'bool', def: true }, res, ...ramp] },
+    params: [...heights, stepover('auto'), stepdown('auto'), ...leaves, dir, { key: 'finishPass', label: 'Finishing wall pass', tab: P, type: 'bool', def: true }, rest, res, ...ramp] },
   contour2d: { name: '2D Contour', group: '2D', icon: 'contour2d', desc: 'Profile around part edges (cut-out)', tools: ['flat', 'bull', 'ball'],
     params: [...heights, stepdown('auto'), { key: 'side', label: 'Edges', tab: G, type: 'select', options: ['outer only', 'all edges'], def: 'outer only' },
       { key: 'finishPasses', label: 'Finishing passes', tab: P, def: 1 }, stepover('auto'), ...leaves, dir,
       { key: 'tabs', label: 'Holding tabs', tab: G, type: 'bool', def: false }, { key: 'tabCount', label: 'Tab count', tab: G, def: 4 },
-      { key: 'tabWidth', label: 'Tab width', unit: 'mm', tab: G, def: 6 }, { key: 'tabHeight', label: 'Tab height', unit: 'mm', tab: G, def: 2 }, res, ...ramp] },
+      { key: 'tabWidth', label: 'Tab width', unit: 'mm', tab: G, def: 6 }, { key: 'tabHeight', label: 'Tab height', unit: 'mm', tab: G, def: 2 },
+      { key: 'tabMode', label: 'Tab placement', tab: G, type: 'select', options: ['auto (avoids clamps)', 'picked'], def: 'auto (avoids clamps)' },
+      { key: 'tabPoints', label: 'Tab positions (pick on the outline)', tab: G, type: 'points', def: [] },
+      { key: 'onionSkin', label: 'Onion skin', unit: 'mm', tab: G, def: 0, help: 'Leave a thin layer at the bottom so parts stay put' },
+      { key: 'finalThrough', label: 'Final pass cuts through the skin', tab: G, type: 'bool', def: false }, res, ...ramp] },
   slot: { name: 'Slot', group: '2D', icon: 'slot', desc: 'Cut a slot along picked centre-line points', tools: ['flat', 'ball'],
     params: [...heights, points, { key: 'depth', label: 'Slot depth', unit: 'mm', tab: G, def: 3 }, stepdown('auto'), ...ramp] },
   trace: { name: 'Trace', group: '2D', icon: 'trace', desc: 'Follow picked curve with tool centre', tools: ['flat', 'ball', 'vbit', 'chamfer'],
@@ -64,6 +69,10 @@ export const OPS = {
   chamfer2d: { name: '2D Chamfer', group: '2D', icon: 'chamfer', desc: 'Chamfer / deburr part edges with a V tool', tools: ['vbit', 'chamfer'],
     params: [...heights, { key: 'width', label: 'Chamfer width', unit: 'mm', tab: G, def: 0.5 }, { key: 'tipOffset', label: 'Tip offset', unit: 'mm', tab: G, def: 0.3 },
       { key: 'edgeZ', label: 'Edge height (blank = part top)', unit: 'mm', tab: G, def: null }, { key: 'side', label: 'Edges', tab: G, type: 'select', options: ['all edges', 'outer only'], def: 'all edges' }, dir, res] },
+  vcarve: { name: 'V-Carve', group: '2D', icon: 'engrave', desc: 'V-bit carving of recessed shapes (signs, inlays)', tools: ['vbit', 'chamfer'],
+    params: [...heights, { key: 'region', label: 'Carve', tab: G, type: 'select', options: ['recessed shapes', 'around raised shapes (plug)'], def: 'recessed shapes' },
+      { key: 'flatDepth', label: 'Max (flat) depth', unit: 'mm', tab: G, def: 0, help: '0 = unlimited (pure V)' }, { key: 'startDepth', label: 'Start depth', unit: 'mm', tab: G, def: 0, help: 'For inlay plugs' },
+      { key: 'margin', label: 'Plug margin', unit: 'mm', tab: G, def: 3 }, stepover('auto'), tol, res] },
   // ---------------- Drilling ----------------
   drill: { name: 'Drill', group: 'Drilling', icon: 'drill', desc: 'Drill / peck / chip-break cycles on holes', tools: ['drill', 'spot', 'flat'],
     params: [...heights, ...holeSel, { key: 'cycle', label: 'Cycle', tab: G, type: 'select', options: ['drill', 'peck', 'chip break', 'dwell'], def: 'peck' },
@@ -73,9 +82,9 @@ export const OPS = {
   // ---------------- 3D ----------------
   adaptive: { name: 'Adaptive Clearing', group: '3D', icon: 'adaptive3d', desc: 'Constant-engagement 3D roughing', tools: ['flat', 'bull'],
     params: [...heights, stepover('auto'), stepdown('auto'), { key: 'radialLeave', label: 'Radial stock to leave', unit: 'mm', tab: P, def: 0.3 }, { key: 'axialLeave', label: 'Axial stock to leave', unit: 'mm', tab: P, def: 0.3 },
-      dir, { key: 'flatDetect', label: 'Flat area detection', tab: P, type: 'bool', def: true }, res, ...ramp] },
+      dir, { key: 'flatDetect', label: 'Flat area detection', tab: P, type: 'bool', def: true }, rest, res, ...ramp] },
   pocket: { name: 'Pocket Clearing', group: '3D', icon: 'pocket3d', desc: 'Offset-pattern 3D roughing', tools: ['flat', 'bull'],
-    params: [...heights, stepover('auto'), stepdown('auto'), { key: 'radialLeave', label: 'Radial stock to leave', unit: 'mm', tab: P, def: 0.3 }, { key: 'axialLeave', label: 'Axial stock to leave', unit: 'mm', tab: P, def: 0.3 }, dir, res, ...ramp] },
+    params: [...heights, stepover('auto'), stepdown('auto'), { key: 'radialLeave', label: 'Radial stock to leave', unit: 'mm', tab: P, def: 0.3 }, { key: 'axialLeave', label: 'Axial stock to leave', unit: 'mm', tab: P, def: 0.3 }, dir, rest, res, ...ramp] },
   steepShallow: { name: 'Steep and Shallow', group: '3D', icon: 'steep', desc: 'Waterline on steep walls, scallop/parallel on shallow areas', tools: ['ball', 'bull'],
     params: [...heights, { key: 'threshold', label: 'Threshold angle', unit: '°', tab: G, def: 40 }, stepover('auto'), stepdown('auto'),
       { key: 'shallowMode', label: 'Shallow pattern', tab: P, type: 'select', options: ['scallop', 'parallel'], def: 'scallop' }, ...leaves, dir, tol, res, ...ramp] },
@@ -111,3 +120,34 @@ export function opDefaults(type) {
   for (const p of OPS[type].params) o[p.key] = Array.isArray(p.def) ? [] : p.def;
   return o;
 }
+
+// Plain-English explanations shown in the inspector ("What is this?").
+export const HELP = {
+  face: 'Skims the top of your stock flat so everything after it starts from a clean, known height. Use a big flat bit and a shallow cut.',
+  adaptive2d: 'Modern roughing for 2D shapes: the bit takes a thin, constant bite but cuts deep. Gentle on the machine and bits, fast overall. Best first step for most pockets.',
+  pocket2d: 'Clears closed pockets by stepping out from the middle in rings. Simple and predictable; adaptive is usually gentler for deep pockets.',
+  contour2d: 'Cuts around the outside (or inside) of your part — used to cut parts free. Add tabs or an onion skin so the part doesn’t break loose at the end.',
+  slot: 'Cuts a slot the width of your bit along a line you click.',
+  trace: 'Runs the tip of the bit exactly along the line you click — handy for grooves and decorative lines.',
+  thread: 'Cuts screw threads inside holes with a thread mill, spiralling up one thread pitch per turn.',
+  bore: 'Makes accurate round holes larger than the bit by spiralling down (helix), then a clean-up circle at the bottom.',
+  circular: 'Clears round pockets with rings that grow outward from the centre.',
+  engrave: 'Engraves along lines or the top edges with a V-bit at a set depth.',
+  chamfer2d: 'Puts a small bevel (chamfer) on the top edges with a V-bit — removes sharp burrs and looks finished.',
+  vcarve: 'V-carving: a pointed V-bit goes deeper where shapes are wider and shallower in tight corners, giving crisp sharp corners. Used for signs and inlays.',
+  drill: 'Drills holes. Peck drilling pulls the drill out now and then to clear chips — safer for deep holes.',
+  adaptive: 'Modern 3D roughing: removes most of the material in deep, thin, constant-load cuts while leaving a little extra for finishing. The best first step for 3D parts.',
+  pocket: 'Older-style 3D roughing using rings of offsets. Simpler than adaptive but loads the bit more in corners.',
+  steepShallow: 'One finishing pass that is smart about slopes: horizontal rings on steep walls and an even pattern on gentle areas.',
+  parallel: 'Finishes surfaces with straight back-and-forth lines — great for gentle curves, weaker on steep walls.',
+  contour: 'Finishes steep walls with horizontal rings at many heights (waterline). Pair it with parallel or scallop for flat areas.',
+  scallop: 'Finishing with an even spacing measured along the surface, so curved areas get the same smooth finish as flat ones.',
+  pencil: 'Cleans out inside corners and fillets that a bigger tool couldn’t reach, running a ball-nose along the creases.',
+  horizontal: 'Runs a clean-up pass around every flat floor it finds.',
+  flat: 'Finishes all flat floors with a flat-bottom bit, leaving them smooth.',
+  ramp: 'Like contour (waterline) but spirals down continuously instead of stepping, so there are no marks where each ring starts.',
+  spiral: 'Finishes rounded areas with one spiral from the centre outwards.',
+  radial: 'Finishes round shapes with lines spreading out from a centre point, like spokes.',
+  morphedSpiral: 'A spiral that follows the shape of the area, for smooth finishes on odd-shaped regions.',
+  project: 'Takes a path you click and follows it over the 3D surface at a set depth.',
+};

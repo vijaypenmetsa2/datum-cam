@@ -77,11 +77,32 @@ The sun/moon button switches between light and dark appearance.
    The status bar checks the cycle time and whether the toolpaths fit the machine envelope.
 7. **Post.** GRBL, grblHAL/FluidNC, LinuxCNC, Mach3/4, UCCNC, Fanuc, Haas or Marlin, in mm or inch.
 
+## Shop-floor helpers
+
+- **Real stock thickness:** type the measured board thickness and every operation updates.
+- **Zero-point wizard:** pick where you touch off. It shows the spot in 3D and tells you how to zero.
+- **Clamps & keep-out zones:** toolpaths hop over them, and the simulation flags any hit.
+- **Flip jobs:** adds alignment-pin holes and creates a "side 2" project with the part flipped.
+- **Nesting:** packs copies of a part onto a sheet.
+- **SVG / DXF import with a check-up:** detects units, closes small gaps and shows open lines. It can make cut-outs, pockets or raised shapes.
+- **V-carve and inlay wizard:** a matched pocket and mirrored plug with a glue gap.
+- **Feeds & speeds:** adjusted for your machine's stiffness. "Safe first cut" mode and **Rate this cut** learn from real results.
+- **Rest machining and air-cut trimming:** uses the material left by earlier operations. Generation runs in parallel workers.
+- **Run times use real acceleration** (GRBL $120–$122) and can be calibrated from an actual job.
+- **G-code check before saving**, plus tool-change modes:
+  - pause
+  - touch-plate probe (G38.2 + G10 L20)
+  - one file per tool
+
+  A printable tool-change checklist is included.
+- **Simulation report:** lists gouges, clamp hits and holder rubbing, with "Ask AI to fix". **Resume from here** writes a restart file.
+- **Settings page** (gear icon), keyboard shortcuts (press <kbd>?</kbd>), and export/import of all projects.
+
 ## Toolpath strategies
 
 | 2D | Drilling | 3D |
 |---|---|---|
-| Face, 2D Adaptive, 2D Pocket, 2D Contour (with tabs), Slot, Trace, Thread, Bore, Circular, Engrave, 2D Chamfer | Drill, peck, chip-break, dwell | Adaptive Clearing, Pocket Clearing, Steep and Shallow, Parallel, Contour (waterline), Scallop, Pencil, Horizontal, Flat, Ramp, Spiral, Radial, Morphed Spiral, Project |
+| Face, 2D Adaptive, V-Carve, 2D Pocket, 2D Contour (with tabs), Slot, Trace, Thread, Bore, Circular, Engrave, 2D Chamfer | Drill, peck, chip-break, dwell | Adaptive Clearing, Pocket Clearing, Steep and Shallow, Parallel, Contour (waterline), Scallop, Pencil, Horizontal, Flat, Ramp, Spiral, Radial, Morphed Spiral, Project |
 
 Supporting features:
 - Climb or conventional milling, and radial and axial stock to leave.

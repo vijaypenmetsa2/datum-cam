@@ -137,7 +137,30 @@ export class Viewer {
     this.grid.position.set(0, 0, box.zmin - 0.01);
   }
 
-  setWCS(p) { this.wcs.position.set(p[0], p[1], p[2]); }
+  setWCS(p) {
+    this.wcs.position.set(p[0], p[1], p[2]);
+    if (!this.wcsDot) {
+      this.wcsDot = new THREE.Mesh(new THREE.SphereGeometry(1.6, 20, 14), new THREE.MeshBasicMaterial({ color: 0xffd60a, depthTest: false }));
+      this.wcsDot.renderOrder = 12; this.wcs.add(this.wcsDot);
+    }
+  }
+
+  // Clamps (orange) and keep-out zones (red) — boxes with xmin..xmax, ymin..ymax, zbot..ztop
+  setFixtures(boxes) {
+    if (this.fixtureGroup) this.setupGroup.remove(this.fixtureGroup);
+    const g = new THREE.Group();
+    for (const b of boxes || []) {
+      const s = [b.xmax - b.xmin, b.ymax - b.ymin, Math.max(0.5, b.ztop - b.zbot)];
+      const geo = new THREE.BoxGeometry(...s);
+      const color = b.kind === 'keep-out' ? 0xff453a : 0xff9f0a;
+      const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color, transparent: true, opacity: b.kind === 'keep-out' ? 0.18 : 0.55, depthWrite: false }));
+      const e = new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color }));
+      const box = new THREE.Group(); box.add(m, e);
+      box.position.set((b.xmin + b.xmax) / 2, (b.ymin + b.ymax) / 2, (b.zbot + b.ztop) / 2);
+      g.add(box);
+    }
+    this.fixtureGroup = g; this.setupGroup.add(g);
+  }
 
   // ---------------- toolpaths
   setToolpath(id, packed, opts = {}) {

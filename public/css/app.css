@@ -83,7 +83,7 @@ input[type=checkbox], input[type=range] { accent-color: var(--accent); }
 .ptab .px { opacity: 0; padding: 2px; background: transparent; border: none; color: var(--muted); border-radius: 3px; }
 .ptab:hover .px, .ptab.on .px { opacity: 1; }
 .ptab .px:hover { background: var(--app-hover); color: var(--text); }
-.ptab-add { background: transparent; border: none; color: var(--muted); padding: 4px; margin: 0 0 4px 2px; align-self: center; border-radius: var(--r-sm); }
+.ptab-add { background: transparent; border: none; color: var(--muted); width: 26px; height: 26px; padding: 0; margin: 0 0 2px 4px; align-self: flex-end; justify-content: center; border-radius: var(--r-sm); }
 .ptab-add:hover { background: var(--app-hover); color: var(--app-bar-text); }
 .top-actions { display: flex; align-items: center; gap: 6px; flex: none; }
 .top-actions button.ghost { color: var(--app-bar-text); opacity: .8; }
@@ -244,8 +244,10 @@ input[type=checkbox], input[type=range] { accent-color: var(--accent); }
 .statusbar { height: 34px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 10px; background: var(--toolbar); border-top: 1px solid var(--line); color: var(--muted); font-size: 11.5px; }
 .tl-label { font-weight: 600; color: var(--text); font-size: 12px; }
 .tl-play { color: var(--accent) !important; }
-.timeline { display: flex; gap: 3px; align-items: center; overflow-x: auto; scrollbar-width: none; max-width: 50%; }
-.timeline::-webkit-scrollbar { display: none; }
+.timeline { display: flex; gap: 3px; align-items: center; overflow-x: auto; overflow-y: hidden; flex: 1 1 auto; min-width: 120px; scrollbar-width: thin; padding-bottom: 1px; scroll-behavior: smooth; }
+.timeline::-webkit-scrollbar { height: 4px; }
+.tl-wrap { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 4px; }
+.tl-arrow { flex: none; padding: 2px 4px !important; }
 .tl-chip { display: flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px 0 6px; background: var(--timeline-item); border: 1px solid var(--line2); border-radius: var(--r-sm); color: var(--text); font-size: 11px; cursor: pointer; flex: none; max-width: 170px; }
 .tl-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tl-chip .ic { color: var(--accent); width: 13px; height: 13px; }
@@ -254,7 +256,7 @@ input[type=checkbox], input[type=range] { accent-color: var(--accent); }
 .tl-chip.err { background: var(--timeline-err); }
 .tl-chip.off { opacity: .45; }
 .tl-n { color: var(--dim); font-size: 10px; }
-.statusbar #status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.statusbar #status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; max-width: 22%; flex: 0 1 auto; }
 .statusbar .spacer { flex: 1; }
 #envCheck, #cycleTime { white-space: nowrap; }
 .ok-txt { color: var(--green); } .bad-txt { color: var(--red); } .warn-txt { color: var(--yellow); }
@@ -324,3 +326,42 @@ pre.code { background: var(--field); border: 1px solid var(--line); border-radiu
 ::-webkit-scrollbar { width: 9px; height: 9px; }
 ::-webkit-scrollbar-thumb { background: var(--line2); border-radius: 5px; border: 2px solid transparent; background-clip: padding-box; }
 ::-webkit-scrollbar-track { background: transparent; }
+
+/* ---------- settings page */
+.settings { display: grid; grid-template-columns: 170px 1fr; gap: 18px; min-height: 60vh; }
+.set-nav { display: flex; flex-direction: column; gap: 2px; position: sticky; top: 0; align-self: start; }
+.set-nav a { padding: 6px 10px; border-radius: var(--r-sm); cursor: pointer; color: var(--muted); }
+.set-nav a:hover { background: var(--hover); color: var(--text); }
+.set-body section { margin-bottom: 18px; }
+.set-body h5:first-child { margin-top: 0; }
+.btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
+kbd { font-family: "IBM Plex Mono", monospace; font-size: 11px; background: var(--field); border: 1px solid var(--line2); border-bottom-width: 2px; border-radius: 4px; padding: 1px 6px; }
+/* zero wizard */
+.zero-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 8px 0 12px; }
+.zero-card { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 6px; border: 1px solid var(--line2); border-radius: var(--r-md); cursor: pointer; text-align: center; font-size: 11.5px; }
+.zero-card:hover { border-color: var(--accent); background: var(--hover); }
+.zero-card.on { border-color: var(--accent); background: var(--accent-soft); }
+/* clamps */
+.fx-row { display: flex; gap: 3px; align-items: center; margin-bottom: 4px; }
+.fx-row select { width: 86px; font-size: 11.5px; padding: 3px 20px 3px 6px; }
+.fx-f { display: flex; align-items: center; gap: 2px; font-size: 10px; color: var(--dim); }
+.fx-f input { width: 38px; padding: 3px 4px; font-size: 11.5px; text-align: right; }
+/* misc */
+.steps { padding-left: 20px; margin: 0; } .steps li { margin: 6px 0; }
+.rate-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.rate { flex-direction: column; align-items: flex-start; gap: 2px; padding: 10px 12px; text-align: left; }
+.rate small { color: var(--muted); font-weight: 400; }
+.d2-canvas { width: 100%; height: auto; background: var(--field); border: 1px solid var(--line); border-radius: var(--r-sm); }
+.help { margin: 8px 10px 0; background: var(--panel2); border: 1px solid var(--line); border-radius: var(--r-sm); padding: 6px 9px; }
+.help summary { cursor: pointer; color: var(--accent); font-size: 12px; display: flex; align-items: center; gap: 6px; list-style: none; }
+.help summary::-webkit-details-marker { display: none; }
+.help p { margin: 6px 0 2px; font-size: 12px; }
+.conf { font-size: 11px; color: var(--muted); }
+.pts-edit { width: 100%; font-family: "IBM Plex Mono", monospace; font-size: 11.5px; resize: vertical; }
+.chk-line { font-size: 12px; padding: 2px 0; } .chk-line.ok { color: var(--green); } .chk-line.warn { color: var(--yellow); } .chk-line.bad { color: var(--red); }
+.tc-step { display: flex; gap: 12px; align-items: flex-start; padding: 9px 0; border-bottom: 1px solid var(--line); }
+.tc-step p { margin: 3px 0; } .tc-step small { color: var(--muted); }
+.tc-n { font-size: 20px; font-weight: 600; color: var(--accent); width: 26px; flex: none; }
+.tc-step input { margin-left: auto; }
+.spinner { display: inline-block; }
+button .spinner { width: 12px; height: 12px; }

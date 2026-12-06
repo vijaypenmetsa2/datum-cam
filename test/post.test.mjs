@@ -27,3 +27,14 @@ assert.match(shifted, /X0 /, 'WCS shift X');
 const inch = postProcess(entries, { post: 'linuxcnc', units: 'inch', wcs: [0, 0, 0], safeZ: 15 });
 assert.match(inch, /G20/); assert.match(inch, /F39\.37\b/, 'inch feed');
 console.log('post tests passed for', Object.keys(POSTS).join(', '));
+
+// touch-plate probe at tool changes (GRBL-family uses G38.2, then G10 L20 sets Z from the plate)
+const probe = postProcess(entries, { post: 'grblHAL', units: 'mm', wcs: [0, 0, 0], safeZ: 15, toolChange: 'probe', probe: { x: 5, y: 6, plate: 15, feed: 100, depth: 30 } });
+assert.match(probe, /G0 X5 Y6/, 'probe: move to plate');
+assert.match(probe, /G38\.2 Z-30 F100/, 'probe: probe move');
+assert.match(probe, /G10 L20 P1 Z15/, 'probe: set Z from plate');
+assert.ok((probe.match(/\bM0\b/g) || []).length >= 2, 'probe: pauses for tool + plate removal');
+assert.doesNotMatch(probe, /T6 M6/, 'probe mode replaces M6');
+const machProbe = postProcess(entries, { post: 'mach', units: 'mm', wcs: [0, 0, 0], safeZ: 15, toolChange: 'probe' });
+assert.match(machProbe, /G31 Z-30/, 'Mach uses G31');
+console.log('probe tool-change tests passed');

@@ -47,7 +47,14 @@ export const MATERIALS = {
 const ROUGH = new Set(['adaptive', 'adaptive2d']);
 const FINISH = new Set(['parallel', 'scallop', 'contour', 'steepShallow', 'pencil', 'spiral', 'radial', 'morphedSpiral', 'ramp', 'project', 'chamfer2d', 'engrave', 'trace']);
 
-export function calcFeeds(opType, tool, materialName, machine = {}) {
+export const RIGIDITY = {
+  light: { name: 'Light (MPCNC, LowRider, 3018)', k: 0.5 },
+  hobby: { name: 'Hobby router (Shapeoko, X-Carve, Onefinity)', k: 0.75 },
+  rigid: { name: 'Rigid router (PrintNC, Avid, steel frame)', k: 1 },
+  mill: { name: 'Mill (Tormach, benchtop mill)', k: 1.25 },
+};
+// extra = { rigidity, safe, log: { feed, rpm, n } } — log comes from the user's "how did that cut go?" ratings
+export function calcFeeds(opType, tool, materialName, machine = {}, extra = {}) {
   const m = MATERIALS[materialName] || MATERIALS['Aluminum 6061'];
   const D = tool.diameter;
   let Vc = m.Vc * (tool.material === 'HSS' ? 0.4 : 1);
@@ -59,6 +66,11 @@ export function calcFeeds(opType, tool, materialName, machine = {}) {
   if (ROUGH.has(opType)) cl *= 1.3;           // radial chip thinning at low engagement
   if (FINISH.has(opType)) cl *= 0.7;
   if (['vbit', 'chamfer', 'spot'].includes(tool.type)) cl *= 0.6;
+  const stiff = RIGIDITY[extra.rigidity]?.k ?? 1;
+  cl *= Math.min(1.1, 0.55 + 0.45 * stiff);           // lighter machines: smaller chips
+  if (extra.safe) cl *= 0.7;                            // "safe first cut" mode
+  if (extra.log) { cl *= extra.log.feed || 1; rpm *= extra.log.rpm || 1; }
+  rpm = Math.min(Math.max(rpm, machine.minRPM || 0), machine.maxRPM || 24000);
   let feed, plunge;
   if (opType === 'drill' || tool.type === 'drill') {
     const fr = Math.min(0.3, Math.max(0.02, 0.012 * D * (m.cl / 0.006)));
@@ -69,7 +81,8 @@ export function calcFeeds(opType, tool, materialName, machine = {}) {
   }
   const maxF = machine.maxFeedXY || Infinity, maxZ = machine.maxFeedZ || Infinity;
   feed = Math.min(feed, maxF); plunge = Math.min(plunge, maxZ, feed);
-  return { rpm: Math.round(rpm), feed: Math.round(feed), plunge: Math.round(plunge), ramp: Math.round(Math.min(feed * 0.5, maxF)), coolant: 'off' };
+  const confidence = extra.log?.n >= 2 ? 'high (from your cuts)' : extra.log ? 'medium (adjusted from your cut)' : extra.safe ? 'cautious (safe first cut)' : 'starting point';
+  return { rpm: Math.round(rpm), feed: Math.round(feed), plunge: Math.round(plunge), ramp: Math.round(Math.min(feed * 0.5, maxF)), coolant: 'off', confidence };
 }
 
 export function clampFeeds(f, machine = {}) {

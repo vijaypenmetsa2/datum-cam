@@ -42,17 +42,22 @@ export function detectHoles(h, partBounds) {
       if (i < 0 || j < 0 || i >= h.nx || j >= h.ny) continue;
       const zc = h.data[j * h.nx + i];
       if (zc > lv - 0.05) continue;
-      // bottom: minimum inside 70% radius
-      let zb = Infinity, through = false;
-      const n = Math.ceil(r * 0.7 / h.res);
+      // bottom: the floor just inside the rim (an annulus), so a counterbore's step is its
+      // floor — not the bottom of the smaller hole below it
+      const ring = [];
+      let negs = 0;
+      const n = Math.ceil(r / h.res);
       for (let dj = -n; dj <= n; dj++) for (let di = -n; di <= n; di++) {
-        if (Math.hypot(di, dj) * h.res > r * 0.7) continue;
+        const d = Math.hypot(di, dj) * h.res;
+        if (d < r * 0.72 || d > Math.max(r * 0.92, r - 2 * h.res)) continue;
         const ii = i + di, jj = j + dj;
         if (ii < 0 || jj < 0 || ii >= h.nx || jj >= h.ny) continue;
         const z = h.data[jj * h.nx + ii];
-        if (z <= NEG) through = true; else zb = Math.min(zb, z);
+        if (z <= NEG) negs++; else ring.push(z);
       }
-      if (through || !isFinite(zb)) { zb = partBounds.zmin; through = true; }
+      let zb, through = false;
+      if (!ring.length || negs > ring.length) { zb = partBounds.zmin; through = true; }
+      else { ring.sort((a, b) => a - b); zb = ring[Math.floor(ring.length / 2)]; }
       const dia = Math.round(r * 2 * 100) / 100;
       const dup = holes.find(o => Math.hypot(o.x - cx, o.y - cy) < 0.3 && Math.abs(o.diameter - dia) < 0.3);
       if (dup) { if (lv > dup.top) dup.top = lv; continue; }

@@ -1,11 +1,14 @@
 // Toolpath worker: keeps the part mesh, builds heightmaps, runs strategies off the UI thread.
-import { buildHeightmap } from './field.js';
+// Several of these run in parallel (a pool). One of them also tracks the "remaining stock"
+// so later operations can skip air cuts and rest-machine only what is left.
+import { buildHeightmap, cloneGrid, sample, NEG, toolProfile } from './field.js';
 import { runStrategy, resolveParams } from './strategies.js';
 import { link, orderPasses, packMoves } from './link.js';
 import { partSummary } from './features.js';
 
 let model = null;          // { tris: Float32Array, bounds }
 const hmCache = new Map(); // key -> heightmap
+let remain = null;         // remaining-stock heightfield { grid, stock }
 
 function gridBounds(stock, margin) {
   return { xmin: stock.xmin - margin, ymin: stock.ymin - margin, xmax: stock.xmax + margin, ymax: stock.ymax + margin };
@@ -20,10 +23,24 @@ function heightmap(stock, margin, res) {
   return hmCache.get(key);
 }
 
+// Clamps / keep-out boxes become obstacles: the heightmap is raised over them (plus clearance).
+function withFixtures(H, fixtures, clearance = 3) {
+  if (!fixtures?.length) return H;
+  const g = cloneGrid(H);
+  for (const f of fixtures) {
+    const x0 = f.xmin - clearance, x1 = f.xmax + clearance, y0 = f.ymin - clearance, y1 = f.ymax + clearance;
+    const i0 = Math.max(0, Math.floor((x0 - g.x0) / g.res)), i1 = Math.min(g.nx - 1, Math.ceil((x1 - g.x0) / g.res));
+    const j0 = Math.max(0, Math.floor((y0 - g.y0) / g.res)), j1 = Math.min(g.ny - 1, Math.ceil((y1 - g.y0) / g.res));
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) { const k = j * g.nx + i; if (g.data[k] < f.ztop) g.data[k] = f.ztop; }
+  }
+  return g;
+}
+
 function autoRes(type, tool, q, stock, margin) {
   const D = tool.diameter;
   const finishing = !['face', 'adaptive', 'adaptive2d', 'pocket', 'pocket2d', 'drill', 'bore', 'thread', 'circular'].includes(type);
   let r = Number(q.resolution) > 0 ? Number(q.resolution) : (finishing ? Math.min(D / 24, Math.max(q.stepover / 3, 0.05)) : Math.min(D / 12, Math.max(q.stepover / 2, 0.1)));
+  if (type === 'vcarve') r = Math.min(r, Math.max(0.05, q.stepover / 2));
   r = Math.max(0.04, Math.min(r, 1));
   const area = (stock.xmax - stock.xmin + 2 * margin) * (stock.ymax - stock.ymin + 2 * margin);
   const flat = !['ball', 'bull', 'vbit', 'chamfer', 'spot', 'drill'].includes(tool.type);
@@ -35,6 +52,228 @@ function autoRes(type, tool, q, stock, margin) {
     r *= 1.15;
   }
   return r;
+}
+
+// ---------------------------------------------------------------- remaining stock
+function stockReset(stock) {
+  const margin = 15;
+  const res = Math.max(0.2, Math.sqrt((stock.xmax - stock.xmin + 2 * margin) * (stock.ymax - stock.ymin + 2 * margin) / 1.2e6));
+  const g = { nx: 0, ny: 0, x0: stock.xmin - margin, y0: stock.ymin - margin, res, data: null };
+  g.nx = Math.ceil((stock.xmax - stock.xmin + 2 * margin) / res) + 1;
+  g.ny = Math.ceil((stock.ymax - stock.ymin + 2 * margin) / res) + 1;
+  g.data = new Float32Array(g.nx * g.ny);
+  for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++) {
+    const x = g.x0 + i * res, y = g.y0 + j * res;
+    g.data[j * g.nx + i] = (x >= stock.xmin && x <= stock.xmax && y >= stock.ymin && y <= stock.ymax) ? stock.zmax : NEG;
+  }
+  remain = { grid: g, stock };
+}
+
+function footprint(tool, res) {
+  const R = tool.diameter / 2, prof = toolProfile(tool), n = Math.ceil(R / res), o = [];
+  for (let dj = -n; dj <= n; dj++) for (let di = -n; di <= n; di++) {
+    const rho = Math.hypot(di, dj) * res;
+    if (rho <= R) o.push(di, dj, prof(rho));
+  }
+  return o;
+}
+
+// Lower the remaining stock along a move list (what this operation will actually remove).
+function stampMoves(moves, tool) {
+  const g = remain.grid, fp = footprint(tool, g.res), step = g.res * 0.75;
+  const stampAt = (x, y, z) => {
+    const ci = Math.round((x - g.x0) / g.res), cj = Math.round((y - g.y0) / g.res);
+    for (let k = 0; k < fp.length; k += 3) {
+      const i = ci + fp[k], j = cj + fp[k + 1];
+      if (i < 0 || j < 0 || i >= g.nx || j >= g.ny) continue;
+      const idx = j * g.nx + i, zz = z + fp[k + 2];
+      if (zz < g.data[idx]) g.data[idx] = zz;
+    }
+  };
+  let px = null, py, pz;
+  for (let i = 0; i < moves.length; i += 4) {
+    const t = moves[i];
+    if (t === 4) continue;
+    const x = moves[i + 1], y = moves[i + 2], z = moves[i + 3];
+    if (px !== null && t !== 0 && Math.min(z, pz) < remain.stock.zmax + 0.01) {
+      const L = Math.hypot(x - px, y - py, z - pz), n = Math.max(1, Math.ceil(L / step));
+      for (let s = 1; s <= n; s++) { const u = s / n; stampAt(px + (x - px) * u, py + (y - py) * u, pz + (z - pz) * u); }
+    }
+    px = x; py = y; pz = z;
+  }
+}
+
+// Does the tool at (x,y,z) touch remaining material? Checks every grid cell under the cutter,
+// with the cutter grown by one cell and a small margin so that thin finishing skins always count.
+let engageFp = null, engageTool = null;
+function engages(x, y, z, tool) {
+  const g = remain.grid;
+  if (engageTool !== tool) {
+    const R = tool.diameter / 2 + g.res, prof = toolProfile(tool), n = Math.ceil(R / g.res), o = [];
+    for (let dj = -n; dj <= n; dj++) for (let di = -n; di <= n; di++) {
+      const rho = Math.hypot(di, dj) * g.res;
+      if (rho <= R) o.push(di, dj, prof(Math.max(0, rho - g.res)));
+    }
+    engageFp = o; engageTool = tool;
+  }
+  const ci = Math.round((x - g.x0) / g.res), cj = Math.round((y - g.y0) / g.res);
+  for (let k = 0; k < engageFp.length; k += 3) {
+    const i = ci + engageFp[k], j = cj + engageFp[k + 1];
+    if (i < 0 || j < 0 || i >= g.nx || j >= g.ny) continue;
+    const v = g.data[j * g.nx + i];
+    if (v > NEG && v > z + engageFp[k + 2] - 0.05) return true;
+  }
+  return false;
+}
+
+// Remove cutting runs that never touch remaining material (air cuts) and tidy the rapids around them.
+function trimAir(moves, tool) {
+  const R = tool.diameter / 2;
+  const n = moves.length / 4;
+  const keep = new Uint8Array(n).fill(1);
+  let saved = 0, removedRuns = 0;
+  let i = 0;
+  while (i < n) {
+    if (moves[i * 4] === 0 || moves[i * 4] === 4) { i++; continue; }
+    // a run = consecutive non-rapid moves
+    let j = i;
+    while (j < n && moves[j * 4] !== 0 && moves[j * 4] !== 4) j++;
+    let engaged = false, len = 0;
+    for (let k = Math.max(i, 1); k < j && !engaged; k++) {
+      const x = moves[k * 4 + 1], y = moves[k * 4 + 2], z = moves[k * 4 + 3];
+      const px = moves[(k - 1) * 4 + 1], py = moves[(k - 1) * 4 + 2], pz = moves[(k - 1) * 4 + 3];
+      const L = Math.hypot(x - px, y - py, z - pz); len += L;
+      const steps = Math.max(1, Math.ceil(L / Math.max(remain.grid.res, R * 0.25)));
+      for (let s = 0; s <= steps && !engaged; s++) {
+        const u = s / steps;
+        engaged = engages(px + (x - px) * u, py + (y - py) * u, pz + (z - pz) * u, tool);
+      }
+    }
+    if (!engaged) { for (let k = i; k < j; k++) keep[k] = 0; saved += len; removedRuns++; }
+    i = j;
+  }
+  if (!removedRuns) return { moves, saved: 0, removedRuns: 0 };
+  // rebuild, collapsing each block of consecutive rapids into: up, across, down
+  const out = [];
+  let rap = [];
+  const flush = () => {
+    if (!rap.length) return;
+    if (rap.length <= 2) { for (const r of rap) out.push(r); rap = []; return; }
+    const first = rap[0], last = rap[rap.length - 1];
+    const top = Math.max(...rap.map(r => r[3]));
+    out.push([0, first[1], first[2], top]);
+    if (first[1] !== last[1] || first[2] !== last[2]) out.push([0, last[1], last[2], top]);
+    if (last[3] !== top) out.push(last);
+    rap = [];
+  };
+  for (let k = 0; k < n; k++) {
+    if (!keep[k]) continue;
+    const m = [moves[k * 4], moves[k * 4 + 1], moves[k * 4 + 2], moves[k * 4 + 3]];
+    if (m[0] === 0) rap.push(m); else { flush(); out.push(m); }
+  }
+  flush();
+  const a = new Float32Array(out.length * 4);
+  out.forEach((m, k) => a.set(m, k * 4));
+  return { moves: a, saved, removedRuns };
+}
+
+// Any cutting point that would pass over a clamp is lifted above it (the tool hops over).
+function hopFixtures(passes, fixtures, pad, warn) {
+  let hopped = 0;
+  const out = passes.map(p => {
+    const pts = [];
+    const src = p.closed ? [...p.pts, p.pts[0]] : p.pts;
+    for (let i = 0; i < src.length; i++) {
+      if (i) {
+        const a = src[i - 1], b = src[i], L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        const n = Math.max(1, Math.ceil(L / 1));
+        for (let s = 1; s < n; s++) { const u = s / n; pts.push([a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u]); }
+      }
+      pts.push(src[i].slice());
+    }
+    let any = false;
+    for (const q of pts) { const t = fixtureTopAt(fixtures, q[0], q[1], pad); if (t > q[2]) { q[2] = t + 1; any = true; } }
+    if (any) hopped++;
+    return any ? { ...p, pts, closed: false } : p;
+  });
+  if (hopped) warn.push(`${hopped} pass(es) lifted over clamps / keep-out zones`);
+  return out;
+}
+function fixtureTopAt(fixtures, x, y, pad) {
+  let t = -Infinity;
+  for (const f of fixtures) if (x > f.xmin - pad && x < f.xmax + pad && y > f.ymin - pad && y < f.ymax + pad) t = Math.max(t, f.ztop);
+  return t;
+}
+
+// total rapid/link travel between consecutive passes, for "travel optimised" stats
+function linkTravel(passes) {
+  let d = 0;
+  for (let i = 1; i < passes.length; i++) {
+    const a = passes[i - 1], b = passes[i];
+    const e = a.closed ? a.pts[0] : a.pts[a.pts.length - 1];
+    d += Math.hypot(b.pts[0][0] - e[0], b.pts[0][1] - e[1]);
+  }
+  return d;
+}
+
+function generate(msg) {
+  if (!model) throw new Error('No part loaded');
+  const t0 = performance.now();
+  const { op, tool, machine, stock, fixtures } = msg;
+  const { q, warn } = resolveParams(op.type, op.params || {}, tool, machine || {});
+  const margin = tool.diameter / 2 + 3;
+  const res = autoRes(op.type, tool, q, stock, margin);
+  const H = heightmap(stock, margin, res);
+  const clear = Number(machine?.fixtureClearance) || 3;
+  const Hfix = withFixtures(H, fixtures, clear);
+  const topRef = Math.max(stock.zmax, ...(fixtures || []).map(f => f.ztop));
+  const useRemain = msg.useRemain && remain;
+  const ctx = { H, Hfix: fixtures?.length ? Hfix : null, tool, q, stock, part: model.bounds, warn, holes: null, fixtures: fixtures || [], remain: useRemain ? remain.grid : null };
+  if (q.restOnly && !useRemain) warn.push('Rest machining needs the operations before this one — generate all to apply it');
+  const out = runStrategy(op.type, ctx);
+  let moves, travelSaved = 0;
+  if (out.moves) moves = out.moves;
+  else {
+    let passes = out.passes.filter(p => p.pts && p.pts.length >= 2);
+    if (fixtures?.length) passes = hopFixtures(passes, fixtures, tool.diameter / 2 + clear, warn);
+    const before = linkTravel(passes);
+    if (out.ordered === 'nn') passes = orderPasses(passes, [stock.xmin, stock.ymin]);
+    else if (out.ordered === 'level') {
+      const byLevel = new Map();
+      for (const p of passes) (byLevel.get(p.level) || byLevel.set(p.level, []).get(p.level)).push(p);
+      let cur = [stock.xmin, stock.ymin]; passes = [];
+      for (const lv of [...byLevel.keys()].sort((a, b) => b - a)) {
+        const o = orderPasses(byLevel.get(lv), cur);
+        passes.push(...o);
+        const last = o[o.length - 1]; cur = last.closed ? last.pts[0] : last.pts[last.pts.length - 1];
+      }
+    } else if (out.ordered === 'group' || out.ordered === 'ring') {
+      const key = p => `${p.pts[0][2].toFixed(4)}|${out.ordered === 'group' ? p.group : p.ring}`;
+      const groups = [];
+      const map = new Map();
+      for (const p of passes) { const k = key(p); if (!map.has(k)) { map.set(k, []); groups.push(k); } map.get(k).push(p); }
+      let cur = [stock.xmin, stock.ymin]; passes = [];
+      for (const k of groups) {
+        const o = orderPasses(map.get(k), cur);
+        passes.push(...o);
+        const last = o[o.length - 1]; cur = last.closed ? last.pts[0] : last.pts[last.pts.length - 1];
+      }
+    }
+    travelSaved = Math.max(0, before - linkTravel(passes));
+    moves = link(passes, {
+      safeZ: topRef + q.clearance, retractZ: topRef + q.retract, cl: out.cl || (fixtures?.length ? H : null),
+      stayDown: out.stayDown || 0, rampAngle: q.rampAngle, feedClear: 1, maxStep: q.stepdown,
+    });
+    if (fixtures?.length) for (const m of moves) if (m.t === 0) m.z = Math.max(m.z, fixtureTopAt(fixtures, m.x, m.y, tool.diameter / 2 + clear));
+  }
+  // drilling-type cycles must also clear clamps
+  if (out.moves && fixtures?.length) for (const m of moves) if (m.t === 0 && m.z >= stock.zmax + q.retract - 1e-6) m.z = Math.max(m.z, topRef + q.retract);
+  const packed = packMoves(moves);
+  return {
+    moves: packed, warnings: warn, travelSaved,
+    resolved: { stepover: q.stepover, stepdown: q.stepdown, resolution: res, clearanceZ: topRef + q.clearance, retractZ: topRef + q.retract },
+    ms: Math.round(performance.now() - t0),
+  };
 }
 
 self.onmessage = (e) => {
@@ -50,53 +289,18 @@ self.onmessage = (e) => {
       const h = heightmap(msg.stock, 2, res);
       self.postMessage({ id: msg.id, ok: true, summary: partSummary(h, model.bounds, msg.stock) });
     } else if (msg.cmd === 'generate') {
-      if (!model) throw new Error('No part loaded');
-      const t0 = performance.now();
-      const { op, tool, machine, stock } = msg;
-      const { q, warn } = resolveParams(op.type, op.params || {}, tool, machine || {});
-      const margin = tool.diameter / 2 + 3;
-      const res = autoRes(op.type, tool, q, stock, margin);
-      const H = heightmap(stock, margin, res);
-      const ctx = { H, tool, q, stock, part: model.bounds, warn, holes: null };
-      const out = runStrategy(op.type, ctx);
-      let moves;
-      if (out.moves) moves = out.moves;
-      else {
-        let passes = out.passes.filter(p => p.pts && p.pts.length >= 2);
-        if (out.ordered === 'nn') passes = orderPasses(passes, [stock.xmin, stock.ymin]);
-        else if (out.ordered === 'level') {
-          const byLevel = new Map();
-          for (const p of passes) (byLevel.get(p.level) || byLevel.set(p.level, []).get(p.level)).push(p);
-          let cur = [stock.xmin, stock.ymin]; passes = [];
-          for (const lv of [...byLevel.keys()].sort((a, b) => b - a)) {
-            const o = orderPasses(byLevel.get(lv), cur);
-            passes.push(...o);
-            const last = o[o.length - 1]; cur = last.closed ? last.pts[0] : last.pts[last.pts.length - 1];
-          }
-        } else if (out.ordered === 'group' || out.ordered === 'ring') {
-          // keep level order (by zTop/z) but nearest-neighbour inside each group
-          const key = p => `${p.pts[0][2].toFixed(4)}|${out.ordered === 'group' ? p.group : p.ring}`;
-          const groups = [];
-          const map = new Map();
-          for (const p of passes) { const k = key(p); if (!map.has(k)) { map.set(k, []); groups.push(k); } map.get(k).push(p); }
-          let cur = [stock.xmin, stock.ymin]; passes = [];
-          for (const k of groups) {
-            const o = orderPasses(map.get(k), cur);
-            passes.push(...o);
-            const last = o[o.length - 1]; cur = last.closed ? last.pts[0] : last.pts[last.pts.length - 1];
-          }
-        }
-        moves = link(passes, {
-          safeZ: stock.zmax + q.clearance, retractZ: stock.zmax + q.retract, cl: out.cl,
-          stayDown: out.stayDown || 0, rampAngle: q.rampAngle, feedClear: 1, maxStep: q.stepdown,
-        });
-      }
-      const packed = packMoves(moves);
-      self.postMessage({
-        id: msg.id, ok: true, moves: packed, warnings: warn,
-        resolved: { stepover: q.stepover, stepdown: q.stepdown, resolution: res, clearanceZ: stock.zmax + q.clearance, retractZ: stock.zmax + q.retract },
-        ms: Math.round(performance.now() - t0),
-      }, [packed.buffer]);
+      const r = generate(msg);
+      self.postMessage({ id: msg.id, ok: true, ...r }, [r.moves.buffer]);
+    } else if (msg.cmd === 'stockReset') {
+      stockReset(msg.stock);
+      self.postMessage({ id: msg.id, ok: true });
+    } else if (msg.cmd === 'stockApply') {
+      // optionally trim air cuts against the remaining stock, then remove this op's material
+      let moves = msg.moves, saved = 0, removedRuns = 0;
+      if (msg.trim && remain) ({ moves, saved, removedRuns } = trimAir(moves, msg.tool));
+      if (remain) stampMoves(moves, msg.tool);
+      const copy = new Float32Array(moves);
+      self.postMessage({ id: msg.id, ok: true, moves: copy, saved, removedRuns }, [copy.buffer]);
     }
   } catch (err) {
     self.postMessage({ id: msg.id, ok: false, error: String(err && err.stack || err) });

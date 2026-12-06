@@ -11,6 +11,8 @@ export class StockSim {
     this.ny = Math.max(2, Math.round(h / this.res) + 1);
     this.rx = w / (this.nx - 1); this.ry = h / (this.ny - 1);
     this.h = new Float32Array(this.nx * this.ny).fill(stock.zmax);
+    this.owner = new Int16Array(this.nx * this.ny).fill(-1); // which timeline entry last cut each cell
+    this.cur = -1;
     const geo = new THREE.PlaneGeometry(w, h, this.nx - 1, this.ny - 1);
     geo.translate((stock.xmin + stock.xmax) / 2, (stock.ymin + stock.ymax) / 2, 0);
     this.geo = geo;
@@ -41,7 +43,12 @@ export class StockSim {
 
   // remember the current stock as the starting point for rewinds
   snapshot() { this.base = this.h.slice(); this.dirty = true; }
-  reset() { if (this.base) this.h.set(this.base); else this.h.fill(this.stock.zmax); this.dirty = true; this.sync(); }
+  reset() { if (this.base) this.h.set(this.base); else this.h.fill(this.stock.zmax); this.owner.fill(-1); this.dirty = true; this.sync(); }
+  heightAt(x, y) {
+    const i = Math.round((x - this.stock.xmin) / this.rx), j = Math.round((y - this.stock.ymin) / this.ry);
+    if (i < 0 || j < 0 || i >= this.nx || j >= this.ny) return -Infinity;
+    return this.h[j * this.nx + i];
+  }
 
   setTool(tool) {
     this.tool = tool;
@@ -64,7 +71,7 @@ export class StockSim {
       const i = ci + o[k], j = cj + o[k + 1];
       if (i < 0 || j < 0 || i >= nx || j >= ny) continue;
       const zz = z + o[k + 2], idx = j * nx + i;
-      if (zz < h[idx]) { h[idx] = zz; this.dirty = true; }
+      if (zz < h[idx]) { h[idx] = zz; this.dirty = true; this.owner[idx] = this.cur; }
     }
   }
 
@@ -106,6 +113,7 @@ export class Timeline {
     entries.forEach((e, ei) => {
       const m = e.moves;
       let prev = null;
+      const first = this.segs.length, tStart = t;
       for (let i = 0; i < m.length; i += 4) {
         const ty = m[i];
         if (ty === 4) { this.segs.push({ ei, i, t0: t, t1: t + m[i + 1], dwell: true }); t += m[i + 1]; continue; }
@@ -118,6 +126,13 @@ export class Timeline {
           t += dt;
         }
         prev = p;
+      }
+      // stretch this operation's timeline to its acceleration-aware estimate
+      const nominal = t - tStart;
+      if (e.seconds > 0 && nominal > 0) {
+        const k = e.seconds / nominal;
+        for (let i = first; i < this.segs.length; i++) { const sg = this.segs[i]; sg.t0 = tStart + (sg.t0 - tStart) * k; sg.t1 = tStart + (sg.t1 - tStart) * k; }
+        t = tStart + e.seconds;
       }
     });
     this.total = t;

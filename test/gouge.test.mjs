@@ -20,7 +20,7 @@ const tools = { flat: { type: 'flat', diameter: 6 }, ball: { type: 'ball', diame
 const fine = buildHeightmap(T, { xmin: stock.xmin - 8, ymin: stock.ymin - 8, xmax: stock.xmax + 8, ymax: stock.ymax + 8 }, 0.1);
 
 // Ops that intentionally cut into the part model (edges/holes features) are excluded.
-const skip = new Set(['drill', 'bore', 'circular', 'thread', 'chamfer2d', 'engrave', 'slot', 'trace', 'project']);
+const skip = new Set(['drill', 'bore', 'circular', 'thread', 'chamfer2d', 'engrave', 'vcarve', 'slot', 'trace', 'project']);
 let fail = 0;
 for (const type of Object.keys(OPS)) {
   if (skip.has(type)) continue;
