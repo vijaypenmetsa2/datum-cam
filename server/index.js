@@ -1,7 +1,9 @@
 import express from 'express';
 import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { ask, status, extractJson } from './ai.js';
+import { ask, status, extractJson, usage } from './ai.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const app = express();
@@ -23,6 +25,29 @@ app.use('/vendor/occt', express.static(path.join(root, 'node_modules', 'occt-imp
 
 app.get('/api/ai/status', async (_req, res) => {
   try { res.json(await status()); } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Subscription usage meters for the top bar. ?refresh=1 forces a fresh reading.
+app.get('/api/ai/usage', async (req, res) => {
+  try { res.json(await usage(req.query.provider === 'codex' ? 'codex' : 'claude', req.query.refresh === '1')); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Models the user can pick. ChatGPT models come from Codex's own cache of what the account offers.
+app.get('/api/ai/models', (_req, res) => {
+  const claude = [
+    { id: '', name: 'Default (Claude Code setting)' },
+    { id: 'opus', name: 'Claude Opus (most capable)' },
+    { id: 'sonnet', name: 'Claude Sonnet (fast + smart)' },
+    { id: 'haiku', name: 'Claude Haiku (fastest)' },
+    { id: 'claude-fable-5-2', name: 'Claude Fable 5.2' },
+  ];
+  let codex = [{ id: '', name: 'Default (Codex setting)' }];
+  try {
+    const cache = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.codex', 'models_cache.json'), 'utf8'));
+    for (const m of cache.models || []) if (m.slug && m.visibility !== 'hide') codex.push({ id: m.slug, name: m.display_name || m.slug });
+  } catch { /* Codex not set up yet */ }
+  res.json({ claude, codex });
 });
 
 // Live version: streams NDJSON events {type:'status'|'progress'|'done'|'error'}.

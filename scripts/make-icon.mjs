@@ -1,4 +1,4 @@
-// Generates build/icon.png (512x512) — orange rounded tile with a white "D" (Datum CAM).
+// Generates build/icon.png (512x512) — blue rounded tile with a white "D" (Datum CAM).
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 
@@ -17,7 +17,7 @@ for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
   const r = 110, m = 16, cx = Math.min(Math.max(x, m + r), S - m - r), cy = Math.min(Math.max(y, m + r), S - m - r);
   const tile = Math.max(0, Math.min(1, r - Math.hypot(x - cx, y - cy) + 0.5));
   const g = y / S;
-  let R = 255 * (1 - g * 0.05), G = 154 - 60 * g, B = 77 - 65 * g;
+  let R = 63 - 53 * g, G = 160 - 68 * g, B = 255;
   const d = Math.min(...strokes.map(s => segDist(x, y, ...s)));
   const ink = Math.max(0, Math.min(1, 26 - d + 0.5));
   R = R + (255 - R) * ink; G = G + (255 - G) * ink; B = B + (255 - B) * ink;

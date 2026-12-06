@@ -34,6 +34,8 @@ const state = {
   post: { post: 'grbl', units: 'mm', programName: 'part', programNumber: 1001 },
   summary: null,
   view: { machine: true, part: true, stock: true, paths: true },
+  models: { claude: '', codex: '' },
+  theme: 'auto',
 };
 let machineRaw = null;   // THREE.Object3D as imported
 let machineStats = null; // bbox stats in display frame
@@ -111,30 +113,171 @@ function machineOffset() {
   return new THREE.Vector3(s.xmin - (e.min[0] + +p[0]), s.ymin - (e.min[1] + +p[1]), s.zmin - +state.machine.tableZ);
 }
 
-// ------------------------------------------------------------------ persistence
-const persistKeys = ['provider', 'machine', 'stock', 'material', 'tools', 'post', 'view'];
+// ------------------------------------------------------------------ persistence + projects
+// Global (shared by every project): machine, tools, AI choice, post, view, theme.
+// Per project: part, stock, material, operations, chat. Each project keeps its part file in IndexedDB.
+const GLOBAL_KEYS = ['provider', 'machine', 'tools', 'post', 'view', 'models', 'theme'];
+const PER_PROJECT = ['part', 'stock', 'material', 'ops', 'selected', 'chat', 'summary', 'lastPlan'];
+const DEFAULT_STOCK = () => ({ mode: 'offset', side: 2, top: 1, bottom: 0, fixed: [100, 100, 25], wcs: 'top-front-left' });
+const projects = { list: [], active: null };
+const runtime = new Map();            // live state of projects opened this session → instant switching
+const partKey = id => `part:${id}`;
+const activeProject = () => projects.list.find(p => p.id === projects.active);
+const freshProject = () => ({ part: null, stock: DEFAULT_STOCK(), material: state.material || 'Aluminum 6061', ops: [], selected: 'setup', chat: [], summary: null, lastPlan: null });
+
+function serializeProject() {
+  return {
+    stock: state.stock, material: state.material, chat: state.chat.slice(-60),
+    ops: state.ops.map(op => ({ id: op.id, type: op.type, name: op.name, toolId: op.toolId, params: op.params, feeds: op.feeds, visible: op.visible, reason: op.reason })),
+    part: state.part ? { name: state.part.name, units: state.part.units, upAxis: state.part.upAxis, rotation: state.part.rotation } : null,
+  };
+}
 function persist() {
-  const o = {}; for (const k of persistKeys) o[k] = state[k];
-  if (state._viewBefore) o.view = { ...state.view, ...state._viewBefore }; // don't save simulation-only visibility
-  o.ops = state.ops.map(op => ({ id: op.id, type: op.type, name: op.name, toolId: op.toolId, params: op.params, feeds: op.feeds, visible: op.visible, reason: op.reason }));
-  o.projectName = $('#projectName').textContent;
-  localStorage.setItem('aicam.v1', JSON.stringify(o));
+  const g = {}; for (const k of GLOBAL_KEYS) g[k] = state[k];
+  if (state._viewBefore) g.view = { ...state.view, ...state._viewBefore }; // don't save simulation-only visibility
+  localStorage.setItem('datum.global', JSON.stringify(g));
+  localStorage.setItem('datum.projects', JSON.stringify(projects));
+  if (projects.active) localStorage.setItem('datum.project.' + projects.active, JSON.stringify(serializeProject()));
 }
 let persistT = null; const persistSoon = () => { clearTimeout(persistT); persistT = setTimeout(persist, 400); };
 
 async function restore() {
   try {
-    const o = JSON.parse(localStorage.getItem('aicam.v1') || 'null');
-    if (o) {
-      for (const k of persistKeys) if (o[k] !== undefined) state[k] = k === 'machine' ? { ...state.machine, ...o[k], limits: { ...DEFAULT_LIMITS, ...o[k].limits } } : o[k];
-      state.ops = (o.ops || []).map(op => ({ ...op, moves: null, status: 'pending', warnings: [] }));
-      if (o.projectName) $('#projectName').textContent = o.projectName;
-    }
+    const old = JSON.parse(localStorage.getItem('aicam.v1') || 'null');   // single-project format from earlier versions
+    const g = JSON.parse(localStorage.getItem('datum.global') || 'null') || old;
+    if (g) for (const k of GLOBAL_KEYS) if (g[k] !== undefined) state[k] = k === 'machine' ? { ...state.machine, ...g[k], limits: { ...DEFAULT_LIMITS, ...g[k].limits } } : k === 'models' ? { ...state.models, ...g[k] } : g[k];
     const mf = await store.get('machineFile');
     if (mf) await loadMachineFile(new File([mf.blob], mf.name), { keepSettings: true, silent: true });
-    const pf = await store.get('partFile');
-    if (pf) await loadPartFile(new File([pf.blob], pf.name), { units: pf.units, upAxis: pf.upAxis, rotation: pf.rotation, silent: true });
-  } catch (e) { console.warn('restore failed', e); }
+    let p = JSON.parse(localStorage.getItem('datum.projects') || 'null');
+    if (!p || !p.list?.length) {
+      const id = uid();
+      p = { list: [{ id, name: old?.projectName && old.projectName !== 'Untitled setup' ? old.projectName : 'Project 1' }], active: id };
+      const pf = await store.get('partFile');
+      if (old || pf) {
+        localStorage.setItem('datum.project.' + id, JSON.stringify({ stock: old?.stock, material: old?.material, ops: old?.ops || [], chat: [], part: pf ? { name: pf.name, units: pf.units, upAxis: pf.upAxis, rotation: pf.rotation } : null }));
+        if (pf) await store.put(partKey(id), { name: pf.name, blob: pf.blob });
+      }
+    }
+    projects.list = p.list;
+    projects.active = null;
+    await switchProject(p.list.some(x => x.id === p.active) ? p.active : p.list[0].id);
+  } catch (e) { console.warn('restore failed', e); if (!projects.list.length) await newProject(); }
+}
+
+async function switchProject(id) {
+  if (id === projects.active) return;
+  stopSim(); stopPick(); closeMenus();
+  if (projects.active && projects.list.some(p => p.id === projects.active)) {
+    persist();
+    const snap = {}; for (const k of PER_PROJECT) snap[k] = state[k];
+    runtime.set(projects.active, snap);
+  }
+  for (const op of state.ops) viewer.removeToolpath(op.id);
+  projects.active = id;
+  const rt = runtime.get(id);
+  let regenerate = false;
+  if (rt) {
+    Object.assign(state, rt);
+    viewer.setPart(state.part?.geometry || null);
+    modelVersion++;
+    for (const op of state.ops) if (op.moves) viewer.setToolpath(op.id, op.moves, { visible: op.visible !== false });
+  } else {
+    Object.assign(state, freshProject());
+    viewer.setPart(null);
+    const saved = JSON.parse(localStorage.getItem('datum.project.' + id) || 'null');
+    if (saved) {
+      state.stock = { ...DEFAULT_STOCK(), ...(saved.stock || {}) };
+      if (saved.material) state.material = saved.material;
+      state.chat = saved.chat || [];
+      state.ops = (saved.ops || []).map(op => ({ ...op, moves: null, status: 'pending', warnings: [] }));
+      if (saved.part) {
+        const pf = await store.get(partKey(id));
+        if (pf) { await loadPartFile(new File([pf.blob], pf.name), { ...saved.part, silent: true }); regenerate = true; }
+      }
+    }
+  }
+  renderProjectTabs(); renderChatLog();
+  refreshScene(); select(opById(state.selected) ? state.selected : 'setup');
+  viewer.fit(new THREE.Vector3(1, -1.2, 0.9));
+  if (regenerate) for (const op of state.ops) generateOp(op, { noFix: true }); // quiet regenerate of saved work
+  persist();
+}
+
+async function newProject(name) {
+  const id = uid();
+  const n = projects.list.length + 1;
+  projects.list.push({ id, name: name || `Project ${n}` });
+  await switchProject(id);
+  return id;
+}
+
+async function deleteProject(id) {
+  const p = projects.list.find(x => x.id === id);
+  if (!p) return;
+  const ok = await confirmDialog(`Delete “${p.name}”?`, 'This removes its part, stock and all toolpaths. This can’t be undone.', 'Delete project');
+  if (!ok) return;
+  const idx = projects.list.indexOf(p);
+  projects.list.splice(idx, 1);
+  localStorage.removeItem('datum.project.' + id);
+  runtime.delete(id);
+  await store.del(partKey(id));
+  if (projects.active === id) {
+    for (const op of state.ops) viewer.removeToolpath(op.id);
+    state.ops = [];
+    projects.active = null;
+    if (!projects.list.length) await newProject('Project 1');
+    else await switchProject(projects.list[Math.max(0, idx - 1)].id);
+  } else { renderProjectTabs(); persist(); }
+  toast(`Deleted ${p.name}`, 'ok');
+}
+
+// Remove the part, stock settings and operations from the current project (keeps the tab).
+async function clearSetup() {
+  const ok = await confirmDialog('Delete this setup?', 'This removes the part, the stock settings and every operation in this project. This can’t be undone.', 'Delete setup');
+  if (!ok) return;
+  stopSim();
+  for (const op of state.ops) viewer.removeToolpath(op.id);
+  Object.assign(state, freshProject());
+  viewer.setPart(null);
+  await store.del(partKey(projects.active));
+  modelVersion++;
+  refreshScene(); select('setup'); persist();
+  toast('Setup deleted', 'ok');
+}
+
+function renderProjectTabs() {
+  const el = $('#projTabs');
+  el.innerHTML = projects.list.map(p => `<div class="ptab ${p.id === projects.active ? 'on' : ''}" data-id="${p.id}" title="${esc(p.name)} — double-click to rename"><span class="pname">${esc(p.name)}</span><button class="px" data-x="${p.id}" title="Delete project">${icon('close', 12)}</button></div>`).join('')
+    + `<button class="ptab-add" id="ptabAdd" title="New project">${icon('plus', 16)}</button>`;
+  el.querySelectorAll('.ptab').forEach(t => {
+    t.onclick = e => { if (!e.target.closest('.px')) switchProject(t.dataset.id); };
+    t.ondblclick = () => renameProject(t);
+  });
+  el.querySelectorAll('.px').forEach(b => b.onclick = e => { e.stopPropagation(); deleteProject(b.dataset.x); });
+  $('#ptabAdd').onclick = () => newProject();
+}
+function renameProject(tab) {
+  const p = projects.list.find(x => x.id === tab.dataset.id);
+  const span = tab.querySelector('.pname');
+  span.contentEditable = 'true'; span.focus();
+  document.getSelection().selectAllChildren(span);
+  let finished = false;
+  const done = keep => { if (finished) return; finished = true; span.contentEditable = 'false'; if (keep) p.name = span.textContent.trim() || p.name; renderProjectTabs(); persist(); };
+  span.onblur = () => done(true);
+  span.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); done(true); } if (e.key === 'Escape') done(false); };
+}
+function renderChatLog() {
+  $('#chatLog').innerHTML = '';
+  const msgs = state.chat; state.chat = [];
+  for (const m of msgs) addChat(m.role, m.text);
+}
+function confirmDialog(title, text, okLabel = 'OK') {
+  return new Promise(resolve => {
+    const dlg = modal({ title, iconName: 'warn', narrow: true, body: `<p class="muted-p" style="font-size:13.5px">${esc(text)}</p>`, foot: `<button id="cNo">Cancel</button><button class="danger" id="cYes">${esc(okLabel)}</button>` });
+    dlg.querySelector('#cNo').onclick = () => { closeModal(); resolve(false); };
+    dlg.querySelector('#cYes').onclick = () => { closeModal(); resolve(true); };
+    dlg.querySelector('#mClose').onclick = () => { closeModal(); resolve(false); };
+  });
 }
 
 // ------------------------------------------------------------------ ribbon
@@ -202,7 +345,8 @@ function renderTree() {
   const mn = node(`${icon('machine')}<span class="nm">${esc(state.machine.name)}</span><span class="meta">${esc(lim.controller)}</span><span class="acts"><button class="ghost" data-a="eye" title="Show/hide machine model">${icon(state.view.machine ? 'eye' : 'eyeOff', 15)}</button></span>`, 0, state.selected === 'machine', () => select('machine'));
   mn.querySelector('[data-a=eye]').onclick = e => { e.stopPropagation(); toggleView('machine'); };
   t.insertAdjacentHTML('beforeend', '<div class="section">SETUP</div>');
-  node(`${icon('setup')}<span class="nm">Setup1</span><span class="meta">${esc(state.material)}</span>`, 0, state.selected === 'setup', () => select('setup'));
+  const sn = node(`${icon('setup')}<span class="nm">Setup</span><span class="meta">${esc(state.material)}</span><span class="acts"><button class="ghost" data-a="clear" title="Delete this setup (part + operations)">${icon('trash', 15)}</button></span>`, 0, state.selected === 'setup', () => select('setup'));
+  sn.querySelector('[data-a=clear]').onclick = e => { e.stopPropagation(); clearSetup(); };
   if (state.part) {
     const s = stockBox();
     node(`${icon('part', 16)}<span class="nm">${esc(state.part.name)}</span>`, 1, false, () => select('setup'));
@@ -382,7 +526,7 @@ function renderSetupProps(P) {
     </div>` : `<div class="box">No part loaded. <button id="impBtn" class="primary" style="margin-top:8px">${icon('upload', 15)}Import part</button></div>`}
   </div>
   ${(() => { const t = totalTime(); return t.ops ? `<div class="box" style="margin:0 14px 10px"><h4>PROGRAM</h4><div class="stat"><span>Total cycle time</span><b class="ct">${fmtTime(t.seconds)}</b></div><div class="stat"><span>Operations</span><span>${t.ops}</span></div><div class="stat"><span>Tool changes</span><span>${t.toolChanges}</span></div><button id="simAllBtn" style="margin-top:8px;width:100%;justify-content:center">${icon('simulate', 15)}Simulate all</button></div>` : ''; })()}
-  <div class="props-actions"><button class="primary" id="planBtn">${icon('ai', 15)}Generate AI toolpaths</button></div>`;
+  <div class="props-actions"><button class="primary" id="planBtn">${icon('ai', 15)}Generate AI toolpaths</button>${state.part ? `<button class="danger-ghost" id="clearBtn" title="Delete this setup">${icon('trash', 15)}</button>` : ''}</div>`;
   const on = (id, fn) => { const el = P.querySelector(id); if (el) el.onchange = () => { fn(el.value); setupChanged(); }; };
   on('#sMat', v => { state.material = v; });
   on('#sMode', v => { s.mode = v; });
@@ -394,6 +538,7 @@ function renderSetupProps(P) {
   P.querySelectorAll('[data-r]').forEach(b => b.onclick = () => { const r = [...state.part.rotation]; r[+b.dataset.r] = (r[+b.dataset.r] + 90) % 360; reorientPart({ rotation: r }); });
   const ib = P.querySelector('#impBtn'); if (ib) ib.onclick = importPart;
   P.querySelector('#planBtn').onclick = openPlanDialog;
+  const cb = P.querySelector('#clearBtn'); if (cb) cb.onclick = clearSetup;
   const sm = P.querySelector('#simAllBtn'); if (sm) sm.onclick = () => startSim();
 }
 
@@ -481,7 +626,7 @@ async function loadPartFile(file, opts = {}) {
     const units = opts.units || guessUnits(raw);
     state.part = { name: file.name, raw, units, upAxis: opts.upAxis || 'Z', rotation: opts.rotation || [0, 0, 0] };
     applyPartTransform();
-    if (!opts.silent) await store.put('partFile', { name: file.name, blob: file, units: state.part.units, upAxis: state.part.upAxis, rotation: state.part.rotation });
+    if (!opts.silent) { await store.put(partKey(projects.active), { name: file.name, blob: file }); persistSoon(); }
     if (!opts.silent) toast(`Loaded ${file.name}`, 'ok');
     select('setup');
     viewer.fit(new THREE.Vector3(1, -1.2, 0.9));
@@ -509,8 +654,7 @@ function applyPartTransform() {
 async function reorientPart(changes) {
   Object.assign(state.part, changes);
   applyPartTransform();
-  const pf = await store.get('partFile');
-  if (pf) await store.put('partFile', { ...pf, units: state.part.units, upAxis: state.part.upAxis, rotation: state.part.rotation });
+  persistSoon();
   viewer.fit();
 }
 async function analyzePart() {
@@ -583,12 +727,13 @@ async function doGenerate(op, { noFix = false } = {}) {
     op.feeds = feeds;
     const r = await work('generate', { op: { type: op.type, params: op.params }, tool, machine: state.machine.limits, stock: stockBox() });
     op.moves = r.moves;
+    const current = state.ops.includes(op); // the user may have switched project meanwhile
     const est = estimateTime(r.moves, op.feeds, state.machine.limits.rapid);
     op.stats = { moves: r.moves.length / 4, ...est, resolved: r.resolved, ms: r.ms, bounds: moveBounds(r.moves) };
     op.warnings = [...fw, ...r.warnings];
     if (!r.moves.length) op.warnings.push('No toolpath was produced — check heights, tool size and geometry');
     op.status = 'ok';
-    viewer.setToolpath(op.id, r.moves, { visible: op.visible !== false, selected: state.selected === op.id });
+    if (current) viewer.setToolpath(op.id, r.moves, { visible: op.visible !== false, selected: state.selected === op.id });
     status(`${op.name}: ${op.stats.moves.toLocaleString()} moves, ${fmtTime(est.seconds)}`);
   } catch (e) {
     if (e.cancelled) { op.status = 'pending'; renderTree(); return; }
@@ -1117,10 +1262,11 @@ async function runAI(panel, { kind, prompt, images = [], label }) {
   const t0 = Date.now();
   try {
     const r = await streamAI({
-      provider: state.provider, prompt, images, signal: panel.ac.signal,
-      onEvent: ev => { if (ev.type === 'status') panel.status(ev.text, 'ai'); else if (ev.type === 'progress') panel.chars(ev.chars); },
+      provider: state.provider, model: state.models[state.provider] || undefined, prompt, images, signal: panel.ac.signal,
+      onEvent: ev => { if (ev.type === 'status') panel.status(ev.text, 'ai'); else if (ev.type === 'progress') panel.chars(ev.chars); else if (ev.type === 'usage') renderUsage(ev.usage); },
     });
     recordMs(kind, Date.now() - t0);
+    if (state.provider === 'codex') refreshUsage();
     return r;
   } catch (e) {
     if (e.name === 'AbortError' || panel.cancelled) throw Object.assign(new Error('Cancelled'), { cancelled: true });
@@ -1366,41 +1512,111 @@ function openPostDialog() {
   };
 }
 
-// ------------------------------------------------------------------ project save / open
+// ------------------------------------------------------------------ project file save / open
 $('#btnSaveProject').onclick = async () => {
   persist();
-  const o = JSON.parse(localStorage.getItem('aicam.v1'));
-  const pf = await store.get('partFile');
-  if (pf) o.partFile = { name: pf.name, units: pf.units, upAxis: pf.upAxis, rotation: pf.rotation, data: await blobToB64(pf.blob) };
+  const p = activeProject();
+  const o = { format: 'datum-cam-project', version: 1, name: p.name, project: serializeProject() };
+  const pf = await store.get(partKey(projects.active));
+  if (pf) o.partData = await blobToB64(pf.blob);
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([JSON.stringify(o)], { type: 'application/json' }));
-  a.download = `${($('#projectName').textContent || 'project').replace(/[^\w.-]+/g, '_')}.datum.json`; a.click();
-  toast('Project saved (machine model not included)', 'ok');
+  a.download = `${(p.name || 'project').replace(/[^\w.-]+/g, '_')}.datum.json`; a.click();
+  toast(`Saved ${a.download}`, 'ok');
 };
 $('#btnOpenProject').onclick = () => {
   const fi = $('#fileInput'); fi.accept = '.json'; fi.value = '';
   fi.onchange = async () => {
     try {
       const o = JSON.parse(await fi.files[0].text());
-      const pf = o.partFile; delete o.partFile;
-      localStorage.setItem('aicam.v1', JSON.stringify(o));
-      if (pf) await store.put('partFile', { name: pf.name, units: pf.units, upAxis: pf.upAxis, rotation: pf.rotation, blob: await (await fetch(pf.data)).blob() });
-      location.reload();
+      const id = uid();
+      const name = o.name || fi.files[0].name.replace(/\.datum\.json$|\.json$/i, '');
+      // also accepts files saved by older versions (one setup per file)
+      const proj = o.project || { stock: o.stock, material: o.material, ops: o.ops || [], chat: [], part: o.partFile ? { name: o.partFile.name, units: o.partFile.units, upAxis: o.partFile.upAxis, rotation: o.partFile.rotation } : null };
+      const data = o.partData || o.partFile?.data;
+      if (data && proj.part) await store.put(partKey(id), { name: proj.part.name, blob: await (await fetch(data)).blob() });
+      localStorage.setItem('datum.project.' + id, JSON.stringify(proj));
+      projects.list.push({ id, name });
+      await switchProject(id);
+      toast(`Opened ${name}`, 'ok');
     } catch (e) { toast('Could not open project: ' + e.message, 'err'); }
   };
   fi.click();
 };
 const blobToB64 = b => new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(b); });
-$('#projectName').addEventListener('input', persistSoon);
 
-// ------------------------------------------------------------------ provider + status
+// ------------------------------------------------------------------ AI provider, model, usage
+let modelLists = { claude: [], codex: [] };
 function setProvider(p) {
   state.provider = p;
   document.querySelectorAll('#providerSwitch button').forEach(b => b.classList.toggle('on', b.dataset.p === p));
   $('#chatProvider').textContent = p === 'codex' ? 'ChatGPT' : 'Claude';
+  renderModelSelect();
+  refreshUsage();
   persistSoon();
 }
 document.querySelectorAll('#providerSwitch button').forEach(b => b.onclick = () => setProvider(b.dataset.p));
+
+function renderModelSelect() {
+  const sel = $('#modelSelect');
+  const cur = state.models[state.provider] || '';
+  const list = [...(modelLists[state.provider] || [{ id: '', name: 'Default' }])];
+  if (cur && !list.some(m => m.id === cur)) list.push({ id: cur, name: cur });
+  sel.innerHTML = list.map(m => `<option value="${esc(m.id)}" ${m.id === cur ? 'selected' : ''}>${esc(m.name)}</option>`).join('') + '<option value="__custom">Other model…</option>';
+}
+$('#modelSelect').onchange = async e => {
+  let v = e.target.value;
+  if (v === '__custom') {
+    v = await promptDialog('Use a different model', `Type the exact model name for ${aiName()} (for example ${state.provider === 'codex' ? 'gpt-6.2-sol' : 'claude-opus-5-5'}).`, state.models[state.provider] || '');
+    if (v == null) { renderModelSelect(); return; }
+  }
+  state.models[state.provider] = v.trim();
+  renderModelSelect(); persistSoon();
+  toast(`${aiName()} will use ${v ? v : 'its default model'}`, 'ok');
+};
+function promptDialog(title, text, value = '') {
+  return new Promise(resolve => {
+    const dlg = modal({ title, iconName: 'edit', narrow: true, body: `<p class="muted-p">${esc(text)}</p><input id="pIn" style="width:100%" value="${esc(value)}" />`, foot: '<button id="pNo">Cancel</button><button class="primary" id="pYes">Use model</button>' });
+    const inp = dlg.querySelector('#pIn'); inp.focus(); inp.select();
+    const ok = () => { closeModal(); resolve(inp.value); };
+    dlg.querySelector('#pYes').onclick = ok;
+    inp.onkeydown = e => { if (e.key === 'Enter') ok(); };
+    dlg.querySelector('#pNo').onclick = () => { closeModal(); resolve(null); };
+    dlg.querySelector('#mClose').onclick = () => { closeModal(); resolve(null); };
+  });
+}
+async function loadModels() {
+  try { modelLists = await (await fetch('/api/ai/models')).json(); } catch { /* offline */ }
+  renderModelSelect();
+}
+
+// Usage meters for the selected subscription (5-hour window + weekly).
+let usageT = null;
+function renderUsage(u) {
+  const el = $('#usage');
+  if (!u || u.error) { el.innerHTML = `<span class="u-empty" title="${esc(u?.error || '')}">Usage —</span>`; return; }
+  const when = t => t ? new Date(t).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : '?';
+  const meter = (label, w) => {
+    if (!w) return '';
+    const p = Math.max(0, Math.min(100, w.percent));
+    const cls = p >= 85 ? 'hi' : p >= 60 ? 'mid' : '';
+    return `<div class="u-meter" title="${label} limit: ${p}% used — resets ${when(w.resetsAt)}"><span>${label}</span><div class="u-bar"><i class="${cls}" style="width:${p}%"></i></div><b>${p}%</b></div>`;
+  };
+  el.innerHTML = meter('5 h', u.session) + meter('Week', u.week);
+  el.title = `${aiName()} subscription usage — click to refresh`;
+}
+async function refreshUsage(force = false) {
+  clearTimeout(usageT);
+  const p = state.provider;
+  try {
+    const r = await fetch(`/api/ai/usage?provider=${p}${force ? '&refresh=1' : ''}`);
+    const u = await r.json();
+    if (p === state.provider) renderUsage(r.ok ? u : { error: u.error });
+  } catch (e) { renderUsage({ error: e.message }); }
+  usageT = setTimeout(refreshUsage, 5 * 60 * 1000);
+}
+$('#usage').onclick = () => refreshUsage(true);
+
 async function checkAI() {
   try {
     const s = await aiStatus();
@@ -1411,6 +1627,21 @@ async function checkAI() {
     }
   } catch { /* server offline */ }
 }
+
+// ------------------------------------------------------------------ appearance (light / dark)
+const mqDark = window.matchMedia('(prefers-color-scheme: dark)');
+function applyTheme() {
+  const dark = state.theme === 'dark' || (state.theme !== 'light' && mqDark.matches);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  viewer.setTheme(dark);
+  $('#btnTheme').innerHTML = icon(dark ? 'moon' : 'sun');
+}
+mqDark.addEventListener('change', applyTheme);
+$('#btnTheme').onclick = () => {
+  const dark = document.documentElement.dataset.theme === 'dark';
+  state.theme = dark ? 'light' : 'dark';
+  applyTheme(); persistSoon();
+};
 
 // ------------------------------------------------------------------ view cube, keys, drag & drop
 document.querySelectorAll('#viewcube button').forEach(b => b.onclick = () => {
@@ -1432,11 +1663,10 @@ vw.addEventListener('drop', e => { e.preventDefault(); const f = e.dataTransfer.
 
 // ------------------------------------------------------------------ boot
 buildRibbon();
-setProvider(state.provider);
+applyTheme();
 renderTree(); renderProps(); refreshScene();
 await restore();
+applyTheme();
 setProvider(state.provider);
-renderTree(); renderProps(); refreshScene();
-if (state.part) { viewer.fit(new THREE.Vector3(1, -1.2, 0.9)); for (const op of state.ops) generateOp(op, { noFix: true }); } // quiet regenerate of saved work
-else viewer.fit(new THREE.Vector3(1, -1.2, 0.9));
+loadModels();
 checkAI();

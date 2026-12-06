@@ -48,6 +48,17 @@ Requires Node.js 20+. The server listens on `127.0.0.1` only. It rejects request
 
 ## Workflow
 
+**Projects.** Each project is a tab across the top. Click **+** to add one, double-click a tab to rename it, and use the **×** to delete it.
+Every project has its own part, stock and toolpaths, so you can work on several at once. Your machine and tool library are shared by all projects.
+
+**AI controls.** At the top right you can:
+- switch between **Claude** and **ChatGPT**
+- pick the **AI model** (e.g. Opus or Sonnet, or any ChatGPT model your account offers)
+- watch the **usage bar**, which shows how much of your 5-hour and weekly subscription limits you have used (click it to refresh)
+
+The sun/moon button switches between light and dark appearance.
+
+
 1. **Machine.** Ribbon → *Machine*. Type what your machine is, e.g. "PrintNC 330x330mm, 150mm Z, grblHAL", and click **Set up my machine**.
    The AI fills in the travel, the controller and safe cutting limits.
    As an option, you can also drop in a 3D model of the machine (STL, STEP, OBJ, GLB, 3MF or IGES). The AI then reads its work envelope and table height from 4 rendered views and the measured flat surfaces.

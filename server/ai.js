@@ -154,6 +154,7 @@ async function askClaude(prompt, images, model, { emit = () => {}, signal } = {}
             }
           }
         } else if (ev.type === 'result') { result = ev.result; isError = !!ev.is_error; }
+        else if (ev.type === 'rate_limit_event') { noteClaudeUsage(ev.rate_limit_info); emit({ type: 'usage', usage: usageCache.claude }); }
       },
     });
     if (isError) throw new Error(result || 'Claude returned an error');
@@ -236,4 +237,61 @@ export function extractJson(text) {
     }
   }
   return null;
+}
+
+// ---------------------------------------------------------------- subscription usage
+// Claude reports usage inside every streamed request; Codex answers a direct query.
+export const usageCache = { claude: null, codex: null };
+
+function noteClaudeUsage(info) {
+  const w = info?.unifiedWindows || {};
+  const win = x => x ? { percent: Math.round((x.utilization ?? 0) * 100), resetsAt: x.resetsAt ? x.resetsAt * 1000 : null, status: x.status } : null;
+  usageCache.claude = { session: win(w.five_hour), week: win(w.seven_day), status: info?.status, at: Date.now() };
+}
+
+async function claudeUsage() {
+  const cmd = findClaude();
+  if (!cmd) throw new Error('Claude Code not installed');
+  // smallest possible request, just to read the usage meters
+  await run(cmd, ['-p', '--output-format', 'stream-json', '--verbose', '--model', 'haiku', '--tools', '', '--no-session-persistence'], {
+    input: 'Reply with: ok', timeoutMs: 60000,
+    onLine: line => { const ev = JSON.parse(line); if (ev.type === 'rate_limit_event') noteClaudeUsage(ev.rate_limit_info); },
+  });
+  return usageCache.claude;
+}
+
+function codexUsage() {
+  const cmd = findCodex();
+  if (!cmd) return Promise.reject(new Error('Codex not installed'));
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, ['app-server'], { env: subscriptionEnv(), windowsHide: true });
+    let buf = '';
+    const done = (fn, v) => { clearTimeout(timer); killTree(child); fn(v); };
+    const timer = setTimeout(() => done(reject, new Error('Codex usage query timed out')), 20000);
+    child.on('error', e => done(reject, e));
+    child.stdout.on('data', d => {
+      buf += d;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1);
+        let msg; try { msg = JSON.parse(line); } catch { continue; }
+        if (msg.id === 2) {
+          const r = msg.result?.rateLimits;
+          if (!r) return done(reject, new Error(msg.error?.message || 'No usage data'));
+          const win = x => x ? { percent: Math.round(x.usedPercent ?? 0), resetsAt: x.resetsAt ? x.resetsAt * 1000 : null, minutes: x.windowDurationMins } : null;
+          usageCache.codex = { session: win(r.primary), week: win(r.secondary), plan: r.planType, at: Date.now() };
+          done(resolve, usageCache.codex);
+        }
+      }
+    });
+    child.stdin.write(JSON.stringify({ id: 1, method: 'initialize', params: { clientInfo: { name: 'datum-cam', version: '1.0.0' } } }) + '\n');
+    child.stdin.write(JSON.stringify({ method: 'initialized' }) + '\n');
+    child.stdin.write(JSON.stringify({ id: 2, method: 'account/rateLimits/read' }) + '\n');
+  });
+}
+
+export async function usage(provider, refresh = false) {
+  if (provider === 'codex') return codexUsage();
+  if (!refresh && usageCache.claude) return usageCache.claude;
+  return claudeUsage();
 }
