@@ -1,0 +1,42 @@
+import express from 'express';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { ask, status, extractJson } from './ai.js';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const app = express();
+// Only this app's own page may call the API (blocks other websites from using your AI login).
+app.use('/api', (req, res, next) => {
+  const origin = req.get('origin');
+  if (origin && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return res.status(403).json({ error: 'Forbidden origin' });
+  if (req.method === 'POST' && !req.is('application/json')) return res.status(415).json({ error: 'JSON only' });
+  next();
+});
+app.use(express.json({ limit: '80mb' }));
+
+app.use('/', express.static(path.join(root, 'public')));
+app.use('/vendor/three', express.static(path.join(root, 'node_modules', 'three')));
+app.use('/samples', express.static(path.join(root, 'samples')));
+app.use('/vendor/occt', express.static(path.join(root, 'node_modules', 'occt-import-js', 'dist')));
+
+app.get('/api/ai/status', async (_req, res) => {
+  try { res.json(await status()); } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Body: { provider: 'claude'|'codex', prompt, images:[{name,data:dataURL}], model?, json?:bool }
+app.post('/api/ai/ask', async (req, res) => {
+  const t0 = Date.now();
+  try {
+    const r = await ask(req.body || {});
+    const out = { ...r, ms: Date.now() - t0 };
+    if (req.body?.json) out.json = extractJson(r.text);
+    res.json(out);
+  } catch (e) {
+    res.status(500).json({ error: e.message, ms: Date.now() - t0 });
+  }
+});
+
+const port = Number(process.env.PORT) || 5173;
+app.listen(port, '127.0.0.1', () => {
+  console.log(`AI CAM running at http://localhost:${port}`);
+});

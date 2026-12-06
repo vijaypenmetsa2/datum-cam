@@ -1,0 +1,84 @@
+// Tool library, materials and a feeds & speeds calculator (works with or without AI).
+
+export const TOOL_TYPES = {
+  flat: 'Flat end mill', ball: 'Ball end mill', bull: 'Bull nose end mill', vbit: 'V-bit / engraver', chamfer: 'Chamfer mill',
+  drill: 'Drill', spot: 'Spot drill', thread: 'Thread mill', face: 'Face mill',
+};
+
+export const DEFAULT_TOOLS = [
+  { id: 'T1', number: 1, type: 'flat', diameter: 6, flutes: 2, fluteLength: 18, shankDiameter: 6, material: 'carbide', name: '6 mm flat 2FL' },
+  { id: 'T2', number: 2, type: 'flat', diameter: 3.175, flutes: 2, fluteLength: 12, shankDiameter: 3.175, material: 'carbide', name: '1/8" flat 2FL' },
+  { id: 'T3', number: 3, type: 'ball', diameter: 6, flutes: 2, fluteLength: 18, shankDiameter: 6, material: 'carbide', name: '6 mm ball 2FL' },
+  { id: 'T4', number: 4, type: 'ball', diameter: 3, flutes: 2, fluteLength: 10, shankDiameter: 3.175, material: 'carbide', name: '3 mm ball 2FL' },
+  { id: 'T5', number: 5, type: 'vbit', diameter: 12.7, angle: 90, flutes: 2, fluteLength: 8, shankDiameter: 6.35, material: 'carbide', name: '90° V-bit' },
+  { id: 'T6', number: 6, type: 'drill', diameter: 5, angle: 118, flutes: 2, fluteLength: 40, shankDiameter: 5, material: 'HSS', name: 'Ø5 drill' },
+  { id: 'T7', number: 7, type: 'bull', diameter: 6, cornerRadius: 1, flutes: 3, fluteLength: 15, shankDiameter: 6, material: 'carbide', name: '6 mm bull R1 3FL' },
+  { id: 'T8', number: 8, type: 'flat', diameter: 25, flutes: 2, fluteLength: 6, shankDiameter: 12.7, material: 'carbide', name: '25 mm surfacing bit' },
+  { id: 'T9', number: 9, type: 'thread', diameter: 4.6, flutes: 3, fluteLength: 12, pitch: 1, shankDiameter: 6, material: 'carbide', name: 'M6 thread mill' },
+];
+
+export function toolLabel(t) {
+  if (!t) return '—';
+  const d = `Ø${+t.diameter.toFixed(3)}`;
+  const extra = t.type === 'bull' ? ` R${t.cornerRadius}` : (t.type === 'vbit' || t.type === 'chamfer' || t.type === 'spot') ? ` ${t.angle}°` : '';
+  return `T${t.number} ${d} ${t.type}${extra}`;
+}
+
+// Vc: surface speed m/min for carbide; cl: chipload per tooth as a fraction of tool diameter.
+export const MATERIALS = {
+  'Aluminum 6061': { Vc: 250, cl: 0.006, clMin: 0.01, clMax: 0.08 },
+  'Aluminum 7075': { Vc: 230, cl: 0.0055, clMin: 0.01, clMax: 0.07 },
+  'Mild steel': { Vc: 100, cl: 0.004, clMin: 0.008, clMax: 0.05 },
+  'Stainless steel': { Vc: 70, cl: 0.0035, clMin: 0.006, clMax: 0.04 },
+  'Brass': { Vc: 200, cl: 0.007, clMin: 0.01, clMax: 0.08 },
+  'Copper': { Vc: 180, cl: 0.006, clMin: 0.01, clMax: 0.06 },
+  'Titanium': { Vc: 50, cl: 0.003, clMin: 0.005, clMax: 0.03 },
+  'Acrylic': { Vc: 300, cl: 0.012, clMin: 0.02, clMax: 0.15 },
+  'Delrin / POM': { Vc: 350, cl: 0.015, clMin: 0.03, clMax: 0.2 },
+  'HDPE / UHMW': { Vc: 400, cl: 0.018, clMin: 0.03, clMax: 0.25 },
+  'Polycarbonate': { Vc: 300, cl: 0.012, clMin: 0.02, clMax: 0.15 },
+  'Hardwood': { Vc: 500, cl: 0.018, clMin: 0.03, clMax: 0.3 },
+  'Softwood': { Vc: 600, cl: 0.022, clMin: 0.04, clMax: 0.35 },
+  'MDF / Plywood': { Vc: 550, cl: 0.02, clMin: 0.04, clMax: 0.3 },
+  'Machinable wax / foam': { Vc: 600, cl: 0.03, clMin: 0.05, clMax: 0.4 },
+  'Carbon fiber / G10': { Vc: 150, cl: 0.0035, clMin: 0.01, clMax: 0.05 },
+};
+
+const ROUGH = new Set(['adaptive', 'adaptive2d']);
+const FINISH = new Set(['parallel', 'scallop', 'contour', 'steepShallow', 'pencil', 'spiral', 'radial', 'morphedSpiral', 'ramp', 'project', 'chamfer2d', 'engrave', 'trace']);
+
+export function calcFeeds(opType, tool, materialName, machine = {}) {
+  const m = MATERIALS[materialName] || MATERIALS['Aluminum 6061'];
+  const D = tool.diameter;
+  let Vc = m.Vc * (tool.material === 'HSS' ? 0.4 : 1);
+  let rpm = (Vc * 1000) / (Math.PI * D);
+  rpm = Math.min(rpm, machine.maxRPM || 24000);
+  rpm = Math.max(rpm, machine.minRPM || 0);
+  const flutes = tool.flutes || 2;
+  let cl = Math.min(m.clMax, Math.max(m.clMin, m.cl * D));
+  if (ROUGH.has(opType)) cl *= 1.3;           // radial chip thinning at low engagement
+  if (FINISH.has(opType)) cl *= 0.7;
+  if (['vbit', 'chamfer', 'spot'].includes(tool.type)) cl *= 0.6;
+  let feed, plunge;
+  if (opType === 'drill' || tool.type === 'drill') {
+    const fr = Math.min(0.3, Math.max(0.02, 0.012 * D * (m.cl / 0.006)));
+    feed = plunge = rpm * fr;
+  } else {
+    feed = rpm * flutes * cl;
+    plunge = feed * 0.3;
+  }
+  const maxF = machine.maxFeedXY || Infinity, maxZ = machine.maxFeedZ || Infinity;
+  feed = Math.min(feed, maxF); plunge = Math.min(plunge, maxZ, feed);
+  return { rpm: Math.round(rpm), feed: Math.round(feed), plunge: Math.round(plunge), ramp: Math.round(Math.min(feed * 0.5, maxF)), coolant: 'off' };
+}
+
+export function clampFeeds(f, machine = {}) {
+  const out = { ...f };
+  const warn = [];
+  if (machine.maxRPM && out.rpm > machine.maxRPM) { warn.push(`Spindle ${out.rpm} → ${machine.maxRPM} rpm (machine max)`); out.rpm = machine.maxRPM; }
+  if (machine.minRPM && out.rpm < machine.minRPM) { warn.push(`Spindle ${out.rpm} → ${machine.minRPM} rpm (machine min)`); out.rpm = machine.minRPM; }
+  if (machine.maxFeedXY && out.feed > machine.maxFeedXY) { warn.push(`Feed ${out.feed} → ${machine.maxFeedXY} mm/min (machine max)`); out.feed = machine.maxFeedXY; }
+  if (machine.maxFeedXY && out.ramp > machine.maxFeedXY) out.ramp = machine.maxFeedXY;
+  if (machine.maxFeedZ && out.plunge > machine.maxFeedZ) { warn.push(`Plunge ${out.plunge} → ${machine.maxFeedZ} mm/min (machine max Z)`); out.plunge = machine.maxFeedZ; }
+  return { feeds: out, warn };
+}

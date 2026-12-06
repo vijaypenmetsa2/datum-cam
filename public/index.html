@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI CAM</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23ff7a1a'/%3E%3Cpath d='M6 17l4-10 4 10M8 13h4M16 7v10' stroke='white' stroke-width='2' fill='none'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/css/app.css" />
+  <script type="importmap">
+    { "imports": { "three": "/vendor/three/build/three.module.js", "three/addons/": "/vendor/three/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="logo">A</span><span>AI&nbsp;CAM</span><span class="ws">MANUFACTURE</span></div>
+    <div class="project" id="projectName" contenteditable="true" spellcheck="false">Untitled setup</div>
+    <div class="top-actions">
+      <button class="ghost" id="btnOpenProject" title="Open project">__folder__</button>
+      <button class="ghost" id="btnSaveProject" title="Save project">__save__</button>
+      <div class="provider" id="providerSwitch">
+        <button data-p="claude" class="on"><i class="dot" id="dotClaude"></i>Claude</button>
+        <button data-p="codex"><i class="dot" id="dotCodex"></i>ChatGPT</button>
+      </div>
+    </div>
+  </header>
+
+  <nav class="ribbon" id="ribbon"></nav>
+
+  <main class="workspace">
+    <aside class="browser panel" id="browserPanel">
+      <div class="panel-head">BROWSER</div>
+      <div class="tree" id="tree"></div>
+    </aside>
+
+    <section class="viewport-wrap">
+      <div id="viewport"></div>
+      <div class="viewcube" id="viewcube">
+        <button data-v="top">TOP</button><button data-v="front">FRONT</button><button data-v="right">RIGHT</button><button data-v="iso">ISO</button><button data-v="fit" title="Fit (double-click viewport)">FIT</button><button data-v="machine" title="Zoom out to the whole machine">MACHINE</button>
+      </div>
+      <div class="legend">
+        <span><i style="background:#3d9bff"></i>Cut</span><span><i style="background:#3ddc84"></i>Ramp/Lead</span><span><i style="background:#ffb02e"></i>Plunge</span><span><i class="dash"></i>Rapid</span>
+      </div>
+      <div class="view-toggles" id="viewToggles"></div>
+      <div class="pickbar hidden" id="pickbar"><span id="pickText">Click on the model to pick points</span><button id="pickUndo">Undo</button><button id="pickClear">Clear</button><button class="primary" id="pickDone">Done</button></div>
+      <div class="simbar" id="simbar">
+        <button class="ghost" id="simPlay" title="Play / pause">__simulate__</button>
+        <input type="range" id="simSlider" min="0" max="1000" value="0" />
+        <span class="simtime" id="simTime">0:00 / 0:00</span>
+        <select id="simSpeed" title="Playback speed"><option value="1">1×</option><option value="5">5×</option><option value="20" selected>20×</option><option value="100">100×</option><option value="500">500×</option></select>
+        <label class="chk"><input type="checkbox" id="simStock" checked /> Stock</label>
+        <label class="chk"><input type="checkbox" id="simPaths" checked /> Paths</label>
+        <button class="ghost" id="simClose" title="Exit simulation">__close__</button>
+      </div>
+      <div class="busy hidden" id="busy"><div class="spinner"></div><span id="busyText">Working…</span></div>
+    </section>
+
+    <aside class="props panel" id="propsPanel"></aside>
+
+    <aside class="chat panel hidden" id="chatPanel">
+      <div class="panel-head">AI ASSISTANT <span class="sub" id="chatProvider"></span><button class="ghost x" id="chatClose">__close__</button></div>
+      <div class="chat-log" id="chatLog"></div>
+      <form class="chat-input" id="chatForm">
+        <textarea id="chatText" rows="2" placeholder="Ask about feeds, change a toolpath, add a finishing pass…"></textarea>
+        <button class="primary" type="submit">__send__</button>
+      </form>
+    </aside>
+  </main>
+
+  <footer class="statusbar">
+    <span id="status">Ready</span>
+    <span class="spacer"></span>
+    <span id="envCheck"></span>
+    <span id="cycleTime"></span>
+  </footer>
+
+  <div class="modal-back hidden" id="modalBack"><div class="modal" id="modal"></div></div>
+  <div class="toasts" id="toasts"></div>
+  <input type="file" id="fileInput" class="hidden" />
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,128 @@
+// Material-removal simulation on a stock heightfield, rendered as a displaced plane.
+import * as THREE from 'three';
+import { toolProfile } from './cam/field.js';
+
+export class StockSim {
+  constructor(stock, maxCells = 300000) {
+    this.stock = stock;
+    const w = stock.xmax - stock.xmin, h = stock.ymax - stock.ymin;
+    this.res = Math.max(0.1, Math.sqrt(w * h / maxCells));
+    this.nx = Math.max(2, Math.round(w / this.res) + 1);
+    this.ny = Math.max(2, Math.round(h / this.res) + 1);
+    this.rx = w / (this.nx - 1); this.ry = h / (this.ny - 1);
+    this.h = new Float32Array(this.nx * this.ny).fill(stock.zmax);
+    const geo = new THREE.PlaneGeometry(w, h, this.nx - 1, this.ny - 1);
+    geo.translate((stock.xmin + stock.xmax) / 2, (stock.ymin + stock.ymax) / 2, 0);
+    this.geo = geo;
+    this.pos = geo.attributes.position;
+    // PlaneGeometry rows go top (+y) to bottom; build index map
+    this.map = new Int32Array(this.nx * this.ny);
+    for (let r = 0; r < this.ny; r++) for (let c = 0; c < this.nx; c++) this.map[(this.ny - 1 - r) * this.nx + c] = r * this.nx + c;
+    const colors = new Float32Array(this.pos.count * 3);
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    this.colors = geo.attributes.color;
+    const mat = new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, metalness: 0.25, roughness: 0.55, side: THREE.DoubleSide });
+    this.mesh = new THREE.Mesh(geo, mat);
+    // side skirt so the block reads as a solid
+    this.skirt = this.makeSkirt();
+    this.group = new THREE.Group();
+    this.group.add(this.mesh, this.skirt);
+    this.dirty = true;
+    this.sync();
+  }
+
+  makeSkirt() {
+    const s = this.stock;
+    const geo = new THREE.BoxGeometry(s.xmax - s.xmin, s.ymax - s.ymin, s.zmax - s.zmin);
+    const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0x8c96a3, transparent: true, opacity: 0.18, depthWrite: false }));
+    m.position.set((s.xmin + s.xmax) / 2, (s.ymin + s.ymax) / 2, (s.zmin + s.zmax) / 2);
+    return m;
+  }
+
+  reset() { this.h.fill(this.stock.zmax); this.dirty = true; this.sync(); }
+
+  setTool(tool) {
+    this.tool = tool;
+    const R = tool.diameter / 2, prof = toolProfile(tool);
+    const ni = Math.ceil(R / this.rx), nj = Math.ceil(R / this.ry);
+    const offs = [];
+    for (let dj = -nj; dj <= nj; dj++) for (let di = -ni; di <= ni; di++) {
+      const rho = Math.hypot(di * this.rx, dj * this.ry);
+      if (rho <= R) offs.push(di, dj, prof(rho));
+    }
+    this.offs = offs;
+  }
+
+  stamp(x, y, z) {
+    const s = this.stock, o = this.offs;
+    if (z >= s.zmax) return;
+    const ci = Math.round((x - s.xmin) / this.rx), cj = Math.round((y - s.ymin) / this.ry);
+    const { nx, ny, h } = this;
+    for (let k = 0; k < o.length; k += 3) {
+      const i = ci + o[k], j = cj + o[k + 1];
+      if (i < 0 || j < 0 || i >= nx || j >= ny) continue;
+      const zz = z + o[k + 2], idx = j * nx + i;
+      if (zz < h[idx]) { h[idx] = zz; this.dirty = true; }
+    }
+  }
+
+  segment(a, b) {
+    const L = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+    const n = Math.max(1, Math.ceil(L / (Math.min(this.rx, this.ry) * 0.7)));
+    for (let s = 1; s <= n; s++) {
+      const t = s / n;
+      this.stamp(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t);
+    }
+  }
+
+  sync(partHeight) {
+    if (!this.dirty) return;
+    const { pos, colors, h, map, stock } = this;
+    const top = stock.zmax, span = Math.max(1, stock.zmax - stock.zmin);
+    for (let k = 0; k < h.length; k++) {
+      const v = map[k];
+      pos.setZ(v, h[k]);
+      const cut = (top - h[k]) / span;
+      let r, g, b;
+      if (h[k] >= top - 1e-4) { r = 0.78; g = 0.6; b = 0.38; }          // untouched stock
+      else { r = 0.62 - cut * 0.25; g = 0.68 - cut * 0.2; b = 0.76 - cut * 0.1; }
+      if (partHeight && partHeight(k) - h[k] > 0.05) { r = 1; g = 0.15; b = 0.15; } // gouge
+      colors.setXYZ(v, r, g, b);
+    }
+    pos.needsUpdate = true; colors.needsUpdate = true;
+    this.geo.computeBoundingSphere();
+    this.dirty = false;
+  }
+}
+
+// Timeline over multiple operations: [{ op, tool, moves, feeds }]
+export class Timeline {
+  constructor(entries, rapid = 5000) {
+    this.entries = entries;
+    this.segs = []; // flat: entry index, move index (end), t0, t1
+    let t = 0;
+    entries.forEach((e, ei) => {
+      const m = e.moves;
+      let prev = null;
+      for (let i = 0; i < m.length; i += 4) {
+        const ty = m[i];
+        if (ty === 4) { this.segs.push({ ei, i, t0: t, t1: t + m[i + 1], dwell: true }); t += m[i + 1]; continue; }
+        const p = [m[i + 1], m[i + 2], m[i + 3]];
+        if (prev) {
+          const L = Math.hypot(p[0] - prev[0], p[1] - prev[1], p[2] - prev[2]);
+          const f = ty === 0 ? rapid : ty === 1 ? e.feeds.feed : ty === 2 ? e.feeds.plunge : (e.feeds.ramp || e.feeds.feed);
+          const dt = L / Math.max(1, f || 1000) * 60;
+          this.segs.push({ ei, i, a: prev, b: p, t0: t, t1: t + dt, cut: ty !== 0 });
+          t += dt;
+        }
+        prev = p;
+      }
+    });
+    this.total = t;
+  }
+  indexAt(t) {
+    let lo = 0, hi = this.segs.length - 1;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (this.segs[m].t1 < t) lo = m + 1; else hi = m; }
+    return lo;
+  }
+}

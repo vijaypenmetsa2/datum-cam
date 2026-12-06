@@ -1,0 +1,839 @@
+// Toolpath strategies. Each returns { passes, cl, stayDown } (linked later) or { moves } (drilling-type cycles).
+import {
+  NEG, clMap, distanceTo, signedDistance, contours, sample, sampleArr, maskAt, label, slopeDeg,
+  densify, clipPolyline, simplify, polyLength,
+} from './field.js';
+import { detectHoles, flatLevels } from './features.js';
+import { RAPID, CUT, PLUNGE, RAMP } from './link.js';
+
+const SLOTTING = new Set(['contour2d', 'slot', 'trace', 'engrave', 'chamfer2d']);
+const FINISH3D = new Set(['steepShallow', 'parallel', 'contour', 'scallop', 'pencil', 'spiral', 'radial', 'morphedSpiral', 'project', 'ramp']);
+
+// ---------------------------------------------------------------- parameter resolution
+export function resolveParams(type, p, tool, m) {
+  const D = tool.diameter, warn = [];
+  const q = { ...p };
+  const num = v => (v === '' || v === null || v === undefined || v === 'auto' || Number.isNaN(Number(v))) ? null : Number(v);
+  const autoSO = { face: 0.7, adaptive2d: 0.15, adaptive: 0.15, pocket2d: 0.45, pocket: 0.45, circular: 0.4, flat: 0.5, horizontal: 0.4, contour2d: 0.2 }[type] ?? (tool.type === 'ball' ? 0.08 : 0.1);
+  const autoSD = { face: 1, adaptive2d: 1.5, adaptive: 1.5, pocket2d: 0.5, pocket: 0.5, circular: 0.5, contour2d: 0.5, slot: 0.3, trace: 1, engrave: 1 }[type] ?? 0.08;
+  q.stepover = num(p.stepover) ?? D * autoSO;
+  q.stepdown = num(p.stepdown) ?? D * autoSD;
+  // ---- machine limits ----
+  const maxDOC = Math.min(m.maxDOC ?? Infinity, (m.maxDOCxD ?? Infinity) * D);
+  const maxWOC = Math.min(m.maxWOC ?? Infinity, (m.maxWOCxD ?? Infinity) * D);
+  const maxSlot = Math.min(m.maxSlotDepth ?? Infinity, (m.maxSlotDepthxD ?? Infinity) * D);
+  if (!FINISH3D.has(type)) {
+    if (q.stepdown > maxDOC) { warn.push(`Stepdown ${q.stepdown.toFixed(2)} → ${maxDOC.toFixed(2)} mm (machine max depth of cut)`); q.stepdown = maxDOC; }
+    if (SLOTTING.has(type) && q.stepdown > maxSlot) { warn.push(`Stepdown ${q.stepdown.toFixed(2)} → ${maxSlot.toFixed(2)} mm (machine max slotting depth)`); q.stepdown = maxSlot; }
+    if (q.stepover > maxWOC) { warn.push(`Stepover ${q.stepover.toFixed(2)} → ${maxWOC.toFixed(2)} mm (machine max width of cut)`); q.stepover = maxWOC; }
+  }
+  if (q.stepover > D) q.stepover = D * 0.95;
+  q.stepover = Math.max(q.stepover, 0.01);
+  q.stepdown = Math.max(q.stepdown, 0.01);
+  q.stayDown = num(p.stayDown) ?? q.stepover * 2.2;
+  q.radialLeave = num(p.radialLeave) ?? 0;
+  q.axialLeave = num(p.axialLeave) ?? 0;
+  q.top = num(p.top); q.bottom = num(p.bottom);
+  q.clearance = num(p.clearance) ?? 10; q.retract = num(p.retract) ?? 4;
+  q.tolerance = num(p.tolerance) ?? 0.02;
+  q.rampAngle = num(p.rampAngle) ?? 3;
+  if (m.maxToolDiameter && D > m.maxToolDiameter) warn.push(`Tool Ø${D} exceeds machine max tool diameter Ø${m.maxToolDiameter}`);
+  return { q, warn };
+}
+
+function levelsFrom(top, bottom, step) {
+  if (!(top > bottom)) return [bottom];
+  const n = Math.max(1, Math.ceil((top - bottom) / step - 1e-6));
+  const out = [];
+  for (let i = 1; i <= n; i++) out.push(top - (top - bottom) * i / n);
+  return out;
+}
+
+const inRect = (r, x, y, e = 0) => x >= r.xmin - e && x <= r.xmax + e && y >= r.ymin - e && y <= r.ymax + e;
+
+// Make a loop travel so that the "material" side is on the right (climb with a CW spindle).
+function orient(pts, f, materialHigh, climb) {
+  const n = pts.length;
+  if (n < 3) return pts;
+  let vote = 0;
+  const eps = 0.05;
+  for (let s = 0; s < 8; s++) {
+    const i = Math.floor((s + 0.5) * n / 8) % n, j = (i + 1) % n;
+    const dx = pts[j][0] - pts[i][0], dy = pts[j][1] - pts[i][1], L = Math.hypot(dx, dy);
+    if (L < 1e-9) continue;
+    const nx = -dy / L, ny = dx / L, mx = (pts[i][0] + pts[j][0]) / 2, my = (pts[i][1] + pts[j][1]) / 2;
+    const left = f(mx + nx * eps, my + ny * eps), right = f(mx - nx * eps, my - ny * eps);
+    if (Math.abs(left - right) < 1e-9) continue;
+    vote += (right > left) === materialHigh ? 1 : -1;
+  }
+  const materialOnRight = vote >= 0;
+  return materialOnRight === climb ? pts : pts.slice().reverse();
+}
+
+const with3 = (pts, z) => pts.map(p => [p[0], p[1], typeof z === 'function' ? z(p[0], p[1]) : z]);
+
+function isoLoops(field, g, level, minLen) {
+  return contours(field, g, level).filter(c => polyLength(c.pts) >= minLen);
+}
+
+// ---------------------------------------------------------------- clearing (adaptive / pocket)
+function rectLoop(r, d, step) {
+  // offset of rectangle r by -d (inset if d>0, rounded outset if d<0), clockwise
+  const pts = [];
+  if (d >= 0) {
+    const x0 = r.xmin + d, x1 = r.xmax - d, y0 = r.ymin + d, y1 = r.ymax - d;
+    if (x1 - x0 < 1e-6 || y1 - y0 < 1e-6) {
+      if (x1 - x0 >= -1e-6 && y1 - y0 >= -1e-6) return [[x0, y0], [x1, y1]];
+      return null;
+    }
+    return densify([[x0, y0], [x0, y1], [x1, y1], [x1, y0]], step, true);
+  }
+  const o = -d, corners = [[r.xmin, r.ymin, Math.PI, 1.5 * Math.PI], [r.xmin, r.ymax, Math.PI / 2, Math.PI], [r.xmax, r.ymax, 0, Math.PI / 2], [r.xmax, r.ymin, -Math.PI / 2, 0]];
+  // clockwise: go around corners in order (xmin,ymin)->(xmin,ymax)->(xmax,ymax)->(xmax,ymin)
+  for (const [cx, cy, a0, a1] of corners) {
+    const n = Math.max(2, Math.ceil((Math.PI / 2) * o / step));
+    for (let s = 0; s <= n; s++) { const a = a1 - (a1 - a0) * s / n; pts.push([cx + o * Math.cos(a), cy + o * Math.sin(a)]); }
+  }
+  return densify(pts, step, true);
+}
+
+function circleLoop(cx, cy, r, step, ccw = true) {
+  const n = Math.max(12, Math.ceil(2 * Math.PI * r / step));
+  const pts = [];
+  for (let s = 0; s < n; s++) { const a = (ccw ? 1 : -1) * 2 * Math.PI * s / n; pts.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]); }
+  return pts;
+}
+
+function clearing(ctx, mode, enclosedOnly) {
+  const { H, tool, q, stock, part, warn } = ctx;
+  const R = tool.diameter / 2, so = q.stepover, g = H;
+  const Cl = clMap(H, tool, q.radialLeave);
+  const top = q.top ?? stock.zmax;
+  const bottom = q.bottom ?? part.zmin;
+  let levels = levelsFrom(top, bottom, q.stepdown);
+  if (q.flatDetect) {
+    for (const f of flatLevels(H)) {
+      const z = f.z + q.axialLeave;
+      if (z < top - 1e-3 && z > bottom + 1e-3 && !levels.some(l => Math.abs(l - z) < 0.05)) levels.push(z);
+    }
+    levels.sort((a, b) => b - a);
+  }
+  const { nx, ny } = g;
+  const climb = q.direction !== 'conventional';
+  const outer = R - so; // tool centre may go this far outside the stock
+  const inBound = new Uint8Array(nx * ny), outside = new Uint8Array(nx * ny);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const x = g.x0 + i * g.res, y = g.y0 + j * g.res, k = j * nx + i;
+    inBound[k] = inRect(stock, x, y, outer) ? 1 : 0;
+    outside[k] = inRect(stock, x, y, 0) ? 0 : 1;
+  }
+  const passes = [];
+  const step = g.res * 0.5;
+  let zPrev = top;
+  for (const z of levels) {
+    const allowed = new Uint8Array(nx * ny);
+    let any = false;
+    for (let k = 0; k < allowed.length; k++) {
+      const c = Cl.data[k];
+      allowed[k] = inBound[k] && (c <= NEG || c + q.axialLeave <= z + 1e-6) ? 1 : 0;
+      if (allowed[k]) any = true;
+    }
+    if (enclosedOnly) {
+      const { labels, count } = label(allowed, nx, ny);
+      const open = new Uint8Array(count);
+      for (let k = 0; k < allowed.length; k++) if (labels[k] >= 0 && outside[k]) open[labels[k]] = 1;
+      any = false;
+      for (let k = 0; k < allowed.length; k++) { if (labels[k] >= 0 && open[labels[k]]) allowed[k] = 0; if (allowed[k]) any = true; }
+    }
+    if (!any) { zPrev = z; continue; }
+    const B = signedDistance(allowed, nx, ny, g.res);
+    const fB = (x, y) => sampleArr(B, g, x, y);
+    const keep = (x, y) => maskAt(allowed, g, x, y) === 1;
+    const levelPasses = [];
+    if (mode === 'pocket') {
+      let maxB = 0;
+      for (let k = 0; k < B.length; k++) if (B[k] > maxB) maxB = B[k];
+      const offs = [];
+      for (let d = g.res * 0.5; d <= maxB; d += so) offs.push(d);
+      offs.reverse(); // inside-out
+      for (const [ri, d] of offs.entries()) {
+        for (const c of isoLoops(B, g, d, g.res * 3)) {
+          const pts = orient(simplify(c.pts, q.tolerance * 0.5), fB, false, climb);
+          levelPasses.push({ pts: with3(pts, z), closed: c.closed, entry: ri === 0 ? 'ramp' : 'ramp', zTop: zPrev, ring: ri });
+        }
+      }
+      passes.push(...levelPasses);
+    } else {
+      // adaptive: wavefronts from the open stock edge, or from a helix in closed pockets
+      const { labels, count } = label(allowed, nx, ny);
+      const open = new Uint8Array(count), best = new Float32Array(count).fill(-1), bestK = new Int32Array(count).fill(-1);
+      for (let k = 0; k < allowed.length; k++) {
+        const lb = labels[k];
+        if (lb < 0) continue;
+        if (outside[k]) open[lb] = 1;
+        if (B[k] > best[lb]) { best[lb] = B[k]; bestK[lb] = k; }
+      }
+      const groups = new Map();
+      const add = (k, pass) => { (groups.get(k) || groups.set(k, []).get(k)).push(pass); };
+      if (open.some(Boolean)) {
+        const keepOpen = (x, y) => { const i = Math.round((x - g.x0) / g.res), j = Math.round((y - g.y0) / g.res); if (i < 0 || j < 0 || i >= nx || j >= ny) return false; const kk = j * nx + i; return allowed[kk] && open[labels[kk]]; };
+        for (let k = 1; ; k++) {
+          const d = so - R + (k - 1) * so;
+          const loop = rectLoop(stock, d, step);
+          if (!loop) break;
+          let pts = loop;
+          if (!climb) pts = pts.slice().reverse();
+          for (const run of clipPolyline(pts, keepOpen, true)) {
+            if (polyLength(run.pts) < g.res * 2) continue;
+            add(k, { pts: with3(simplify(run.pts, q.tolerance * 0.5), z), closed: run.closed, entry: 'plunge', zTop: zPrev });
+          }
+          if (d > Math.min(stock.xmax - stock.xmin, stock.ymax - stock.ymin) / 2) break;
+        }
+      }
+      for (let c = 0; c < count; c++) {
+        if (open[c] || bestK[c] < 0) continue;
+        const k0 = bestK[c], cx = g.x0 + (k0 % nx) * g.res, cy = g.y0 + Math.floor(k0 / nx) * g.res;
+        const keepC = (x, y) => { const i = Math.round((x - g.x0) / g.res), j = Math.round((y - g.y0) / g.res); if (i < 0 || j < 0 || i >= nx || j >= ny) return false; return labels[j * nx + i] === c; };
+        const rh = Math.max(0.05, Math.min(R * 0.5, best[c] * 0.8));
+        const helixPass = { pts: with3(circleLoop(cx, cy, rh, step, climb), z), closed: true, entry: 'helix', helix: { cx, cy, r: rh }, zTop: zPrev };
+        add(0, helixPass);
+        for (let k = 1; ; k++) {
+          const r = rh + k * so;
+          if (r > best[c] + 2 * R + so * 2 && r > 4 * so) {
+            // stop once the circle no longer touches the pocket
+            const probe = circleLoop(cx, cy, r, step, climb);
+            if (!probe.some(p => keepC(p[0], p[1]))) break;
+          }
+          if (r > 5000) break;
+          const loop = circleLoop(cx, cy, r, step, climb);
+          for (const run of clipPolyline(loop, keepC, true)) {
+            if (polyLength(run.pts) < g.res * 2) continue;
+            add(k, { pts: with3(simplify(run.pts, q.tolerance * 0.5), z), closed: run.closed, entry: 'plunge', zTop: zPrev });
+          }
+        }
+      }
+      const ks = [...groups.keys()].sort((a, b) => a - b);
+      for (const k of ks) for (const p of groups.get(k)) levelPasses.push({ ...p, group: k });
+      // finishing pass along walls and islands at this level
+      for (const c of isoLoops(B, g, g.res * 0.5, g.res * 3)) {
+        const pts = orient(simplify(c.pts, q.tolerance * 0.5), fB, false, climb);
+        levelPasses.push({ pts: with3(pts, z), closed: c.closed, entry: 'plunge', zTop: zPrev, group: 1e9 });
+      }
+      passes.push(...levelPasses);
+    }
+    zPrev = z;
+    void keep;
+  }
+  return { passes, cl: offsetGrid(Cl, q.axialLeave), stayDown: q.stayDown, ordered: mode === 'pocket' ? 'ring' : 'group' };
+}
+
+function offsetGrid(g, dz) {
+  if (!dz) return g;
+  const d = new Float32Array(g.data.length);
+  for (let k = 0; k < d.length; k++) d[k] = g.data[k] <= NEG ? NEG : g.data[k] + dz;
+  return { ...g, data: d };
+}
+
+// ---------------------------------------------------------------- 2D operations
+function face(ctx) {
+  const { tool, q, stock, part } = ctx;
+  const R = tool.diameter / 2, so = q.stepover;
+  const top = q.top ?? stock.zmax, bottom = q.bottom ?? Math.min(stock.zmax, part.zmax) + q.axialLeave;
+  const levels = top - bottom > 1e-3 ? levelsFrom(top, bottom, q.stepdown) : [bottom];
+  const ext = R + (Number(q.passExtension) || 2);
+  const a = (Number(q.angle) || 0) * Math.PI / 180, ux = Math.cos(a), uy = Math.sin(a), vx = -uy, vy = ux;
+  const cs = [[stock.xmin, stock.ymin], [stock.xmax, stock.ymin], [stock.xmax, stock.ymax], [stock.xmin, stock.ymax]];
+  const us = cs.map(c => c[0] * ux + c[1] * uy), vs = cs.map(c => c[0] * vx + c[1] * vy);
+  const u0 = Math.min(...us) - ext, u1 = Math.max(...us) + ext, v0 = Math.min(...vs), v1 = Math.max(...vs);
+  const lines = [];
+  for (let v = v0 + R * 0.5; ; v += so) { lines.push(Math.min(v, v1 - R * 0.5)); if (v >= v1 - R * 0.5) break; }
+  const passes = [];
+  for (const z of levels) {
+    const pts = [];
+    lines.forEach((v, i) => {
+      const s = i % 2 ? [u1, u0] : [u0, u1];
+      for (const u of s) pts.push([u * ux + v * vx, u * uy + v * vy, z]);
+    });
+    passes.push({ pts, closed: false, entry: 'plunge', zTop: z, noReverse: true });
+  }
+  return { passes, cl: null, stayDown: 0, ordered: 'as-is' };
+}
+
+function contour2d(ctx) {
+  const { H, tool, q, stock, part } = ctx;
+  const R = tool.diameter / 2, g = H, { nx, ny } = g;
+  const bottom = q.bottom ?? part.zmin, top = q.top ?? stock.zmax;
+  const mask = new Uint8Array(nx * ny);
+  for (let k = 0; k < mask.length; k++) mask[k] = H.data[k] > bottom + 1e-3 ? 1 : 0;
+  if (q.side === 'outer only') fillHoles(mask, nx, ny);
+  const D = distanceTo(mask, nx, ny, g.res);
+  const fD = (x, y) => sampleArr(D, g, x, y);
+  const climb = q.direction !== 'conventional';
+  const nFin = Math.max(1, Math.round(Number(q.finishPasses) || 1));
+  const offsets = [];
+  for (let i = nFin - 1; i >= 0; i--) offsets.push(R + q.radialLeave + g.res * 0.71 + i * q.stepover);
+  const loopsByOff = offsets.map(o => isoLoops(D, g, o, g.res * 3).map(c => orient(simplify(c.pts, q.tolerance * 0.5), fD, false, climb)));
+  const levels = levelsFrom(top, bottom + q.axialLeave, q.stepdown);
+  const tabTop = bottom + (Number(q.tabHeight) || 0);
+  const passes = [];
+  let zPrev = top;
+  for (const z of levels) {
+    for (const loops of loopsByOff) for (const lp of loops) {
+      let pts = with3(lp, z);
+      if (q.tabs && z < tabTop) pts = applyTabs(pts, Number(q.tabCount) || 4, (Number(q.tabWidth) || 6) + 2 * R, tabTop, g.res * 0.5);
+      passes.push({ pts, closed: true, entry: 'ramp', zTop: zPrev });
+    }
+    zPrev = z;
+  }
+  return { passes, cl: null, stayDown: q.stayDown, ordered: 'as-is' };
+}
+
+function fillHoles(mask, nx, ny) {
+  const free = new Uint8Array(mask.length);
+  for (let k = 0; k < mask.length; k++) free[k] = mask[k] ? 0 : 1;
+  const { labels, count } = label(free, nx, ny);
+  const border = new Uint8Array(count);
+  for (let i = 0; i < nx; i++) { if (labels[i] >= 0) border[labels[i]] = 1; const k = (ny - 1) * nx + i; if (labels[k] >= 0) border[labels[k]] = 1; }
+  for (let j = 0; j < ny; j++) { const a = j * nx, b = j * nx + nx - 1; if (labels[a] >= 0) border[labels[a]] = 1; if (labels[b] >= 0) border[labels[b]] = 1; }
+  for (let k = 0; k < mask.length; k++) if (labels[k] >= 0 && !border[labels[k]]) mask[k] = 1;
+}
+
+function applyTabs(pts, n, width, zTab, step) {
+  const loop = densify(pts, step, true);
+  const L = polyLength([...loop, loop[0]]);
+  const centers = Array.from({ length: n }, (_, i) => L * (i + 0.5) / n);
+  let s = 0;
+  return loop.map((p, i) => {
+    if (i) s += Math.hypot(p[0] - loop[i - 1][0], p[1] - loop[i - 1][1]);
+    const inTab = centers.some(c => Math.abs(s - c) < width / 2);
+    return inTab ? [p[0], p[1], Math.max(p[2], zTab)] : p;
+  });
+}
+
+function pathPasses(ctx, zAt, multiLevelFrom) {
+  const { q, tool } = ctx;
+  const pts = (q.path || []).map(p => [Number(p[0]), Number(p[1])]).filter(p => isFinite(p[0]) && isFinite(p[1]));
+  if (pts.length < 2) { ctx.warn.push('Pick at least 2 points in the viewport (Geometry tab → Pick)'); return { passes: [], cl: null }; }
+  const dense = densify(pts, Math.max(0.1, tool.diameter / 10));
+  const passes = [];
+  if (multiLevelFrom != null) {
+    const target = dense.map(p => zAt(p[0], p[1]));
+    const minT = Math.min(...target);
+    const levels = levelsFrom(multiLevelFrom, minT, q.stepdown);
+    let zPrev = multiLevelFrom;
+    for (const z of levels) {
+      passes.push({ pts: dense.map((p, i) => [p[0], p[1], Math.max(target[i], z)]), closed: false, entry: 'plunge', zTop: zPrev });
+      zPrev = z;
+    }
+  } else passes.push({ pts: dense.map(p => [p[0], p[1], zAt(p[0], p[1])]), closed: false, entry: 'plunge' });
+  passes.forEach(p => { p.pts = simplify(p.pts, q.tolerance || 0.01); });
+  return { passes, cl: null, stayDown: 0, ordered: 'as-is' };
+}
+
+function chamfer2d(ctx, engrave) {
+  const { H, tool, q, part, stock } = ctx;
+  const g = H, { nx, ny } = g;
+  if (engrave && (q.path || []).length >= 2) {
+    const top = q.top ?? null;
+    return pathPasses(ctx, (x, y) => { const h = sample(H, x, y); return (top ?? (h > NEG ? h : stock.zmax)) - (Number(q.depth) || 0.3); }, null);
+  }
+  const edgeZ = q.edgeZ ?? (flatLevels(H, 9)[0]?.z ?? part.zmax);
+  const mask = new Uint8Array(nx * ny);
+  for (let k = 0; k < mask.length; k++) mask[k] = H.data[k] >= edgeZ - 0.01 ? 1 : 0;
+  if (q.side === 'outer only') fillHoles(mask, nx, ny);
+  const D = distanceTo(mask, nx, ny, g.res);
+  const fD = (x, y) => sampleArr(D, g, x, y);
+  let off, z;
+  if (engrave) { off = g.res * 0.5; z = edgeZ - (Number(q.depth) || 0.3); }
+  else {
+    const half = ((tool.angle || 90) / 2) * Math.PI / 180;
+    const w = Number(q.width) || 0.5, t = Number(q.tipOffset) || 0;
+    off = Math.max(g.res * 0.5, t);
+    const d = (w + off) / Math.tan(half);
+    if ((w + off) > tool.diameter / 2) ctx.warn.push('Chamfer wider than the tool can reach — reduce width or use a bigger tool');
+    z = edgeZ - d;
+  }
+  const climb = q.direction !== 'conventional';
+  const passes = isoLoops(D, g, off, g.res * 3).map(c => ({
+    pts: with3(orient(simplify(c.pts, (q.tolerance || 0.02) * 0.5), fD, false, climb), z), closed: c.closed, entry: 'plunge', zTop: edgeZ,
+  }));
+  return { passes, cl: null, stayDown: 0, ordered: 'nn' };
+}
+
+// ---------------------------------------------------------------- holes
+function holeList(ctx) {
+  const { H, q, part, stock, tool } = ctx;
+  if (q.holeSelect === 'picked points') {
+    return (q.path || []).map(p => {
+      const h = sample(H, p[0], p[1]);
+      return { x: +p[0], y: +p[1], diameter: tool.diameter, top: q.top ?? (h > NEG ? h : stock.zmax), bottom: q.bottom ?? part.zmin, through: q.bottom == null };
+    });
+  }
+  let holes = ctx.holes || (ctx.holes = detectHoles(H, part));
+  if (q.holeSelect === 'diameter range') holes = holes.filter(h => h.diameter >= (Number(q.minDia) || 0) && h.diameter <= (Number(q.maxDia) || 1e9));
+  return holes.map(h => ({ ...h, top: q.top ?? h.top, bottom: q.bottom ?? h.bottom }));
+}
+
+function orderHoles(holes) {
+  const out = [], left = holes.slice();
+  let cur = [0, 0];
+  while (left.length) {
+    let bi = 0, bd = Infinity;
+    left.forEach((h, i) => { const d = Math.hypot(h.x - cur[0], h.y - cur[1]); if (d < bd) { bd = d; bi = i; } });
+    const h = left.splice(bi, 1)[0]; out.push(h); cur = [h.x, h.y];
+  }
+  return out;
+}
+
+function drill(ctx) {
+  const { tool, q, stock } = ctx;
+  const holes = orderHoles(holeList(ctx));
+  if (!holes.length) ctx.warn.push('No holes found for drilling');
+  const safeZ = stock.zmax + q.clearance, retractZ = stock.zmax + q.retract;
+  const half = ((tool.angle || 118) / 2) * Math.PI / 180;
+  const tipLen = tool.type === 'drill' ? (tool.diameter / 2) / Math.tan(half) : 0;
+  const peck = Number(q.peck) > 0 ? Number(q.peck) : tool.diameter;
+  const moves = [];
+  const M = (t, x, y, z) => moves.push({ t, x, y, z });
+  for (const h of holes) {
+    const rPlane = Math.max(h.top, stock.zmax) + 1.5;
+    let zb = h.bottom;
+    if (Number(q.spotOnly) > 0) zb = h.top - Number(q.spotOnly);
+    else if (h.through && q.tipThrough) zb = h.bottom - tipLen - (Number(q.breakthrough) || 0);
+    if (!moves.length) M(RAPID, h.x, h.y, safeZ);
+    M(RAPID, h.x, h.y, retractZ); M(RAPID, h.x, h.y, rPlane);
+    if (q.cycle === 'drill' || q.cycle === 'dwell' || Number(q.spotOnly) > 0) {
+      M(PLUNGE, h.x, h.y, zb);
+      if (q.cycle === 'dwell') moves.push({ t: 4, x: Number(q.dwell) || 0.3, y: 0, z: zb, dwell: true, px: h.x, py: h.y });
+    } else {
+      let z = h.top;
+      while (z > zb + 1e-6) {
+        const zn = Math.max(zb, z - peck);
+        M(PLUNGE, h.x, h.y, zn);
+        if (zn <= zb + 1e-6) break;
+        if (q.cycle === 'peck') { M(RAPID, h.x, h.y, rPlane); M(RAPID, h.x, h.y, zn + 0.5); }
+        else M(RAPID, h.x, h.y, zn + 0.5);
+        z = zn;
+      }
+    }
+    M(RAPID, h.x, h.y, retractZ);
+  }
+  if (moves.length) M(RAPID, moves[moves.length - 1].px ?? moves[moves.length - 1].x, moves[moves.length - 1].py ?? moves[moves.length - 1].y, safeZ);
+  return { moves };
+}
+
+function helixPts(cx, cy, r, z0, z1, pitch, ccw = true, a0 = 0) {
+  const revs = Math.max(1e-3, Math.abs(z0 - z1) / pitch);
+  const n = Math.max(24, Math.ceil(revs * 72));
+  const pts = [];
+  for (let s = 0; s <= n; s++) {
+    const a = a0 + (ccw ? 1 : -1) * (s / n) * revs * 2 * Math.PI;
+    pts.push([cx + r * Math.cos(a), cy + r * Math.sin(a), z0 + (z1 - z0) * s / n]);
+  }
+  return pts;
+}
+
+function bore(ctx) {
+  const { tool, q, stock } = ctx;
+  const R = tool.diameter / 2;
+  const holes = orderHoles(holeList(ctx));
+  const pitch = Number(q.pitch) > 0 ? Number(q.pitch) : Math.min(q.stepdown, R * 0.5);
+  const safeZ = stock.zmax + q.clearance, retractZ = stock.zmax + q.retract;
+  const moves = [];
+  const M = (t, p) => moves.push({ t, x: p[0], y: p[1], z: p[2] });
+  for (const h of holes) {
+    const rh = h.diameter / 2 - R - q.radialLeave;
+    if (rh < 0.02) { ctx.warn.push(`Hole Ø${h.diameter} too small for Ø${tool.diameter} tool`); continue; }
+    const top = Math.max(h.top, stock.zmax) , zb = h.bottom + q.axialLeave;
+    if (!moves.length) M(RAPID, [h.x + rh, h.y, safeZ]);
+    M(RAPID, [h.x + rh, h.y, retractZ]); M(RAPID, [h.x + rh, h.y, top + 1]);
+    const hx = helixPts(h.x, h.y, rh, top + 0.5, zb, pitch, q.direction !== 'conventional');
+    M(PLUNGE, hx[0]);
+    for (const p of hx) M(RAMP, p);
+    const a = Math.atan2(hx[hx.length - 1][1] - h.y, hx[hx.length - 1][0] - h.x);
+    if (q.finishPass !== false) for (const p of helixPts(h.x, h.y, rh, zb, zb, 1, q.direction !== 'conventional', a).slice(1)) M(CUT, p);
+    // full circle at bottom using helixPts with zero pitch fallback
+    M(CUT, [h.x, h.y, zb]);
+    M(RAPID, [h.x, h.y, retractZ]);
+  }
+  if (moves.length) { const l = moves[moves.length - 1]; M(RAPID, [l.x, l.y, safeZ]); }
+  return { moves };
+}
+
+function circular(ctx) {
+  const { tool, q, stock } = ctx;
+  const R = tool.diameter / 2, so = q.stepover;
+  const passes = [];
+  for (const h of orderHoles(holeList(ctx))) {
+    const rmax = h.diameter / 2 - R - q.radialLeave;
+    if (rmax < 0.02) { ctx.warn.push(`Hole Ø${h.diameter} too small for Ø${tool.diameter} tool`); continue; }
+    const top = Math.max(h.top, stock.zmax);
+    let zPrev = top;
+    for (const z of levelsFrom(top, h.bottom + q.axialLeave, q.stepdown)) {
+      const rs = [];
+      for (let r = Math.min(rmax, Math.max(0.05, so * 0.5)); r < rmax - 1e-6; r += so) rs.push(r);
+      rs.push(rmax);
+      rs.forEach((r, i) => passes.push({
+        pts: with3(circleLoop(h.x, h.y, r, 0.2, q.direction !== 'conventional'), z), closed: true,
+        entry: i === 0 ? 'helix' : 'plunge', helix: { cx: h.x, cy: h.y, r: rs[0] }, zTop: zPrev,
+      }));
+      zPrev = z;
+    }
+  }
+  return { passes, cl: null, stayDown: so * 1.6, ordered: 'as-is' };
+}
+
+function thread(ctx) {
+  const { tool, q, stock } = ctx;
+  const R = tool.diameter / 2, pitch = Number(q.pitch) || 1;
+  const safeZ = stock.zmax + q.clearance, retractZ = stock.zmax + q.retract;
+  const moves = [];
+  const M = (t, p) => moves.push({ t, x: p[0], y: p[1], z: p[2] });
+  for (const h of orderHoles(holeList(ctx))) {
+    const Dm = Number(q.threadDia) > 0 ? Number(q.threadDia) : h.diameter;
+    const internal = q.internal !== false;
+    const rh = internal ? Dm / 2 - R : Dm / 2 + R;
+    if (internal && rh <= 0.05) { ctx.warn.push(`Thread Ø${Dm} too small for Ø${tool.diameter} thread mill`); continue; }
+    const len = Number(q.threadDepth) > 0 ? Number(q.threadDepth) : (h.top - h.bottom);
+    const zTop = h.top, zBot = h.top - len;
+    // right-hand internal, bottom-up = CCW (climb); left-hand reverses
+    const ccw = (q.rightHand !== false) === internal;
+    const start = internal ? [h.x, h.y] : [h.x + rh + R + 1, h.y];
+    if (!moves.length) M(RAPID, [start[0], start[1], safeZ]);
+    M(RAPID, [start[0], start[1], retractZ]);
+    M(RAPID, [start[0], start[1], Math.max(zTop, stock.zmax) + 1]);
+    M(PLUNGE, [start[0], start[1], zBot]);
+    // lead-in quarter arc
+    for (let s = 1; s <= 12; s++) { const t = s / 12; M(RAMP, [start[0] + (h.x + rh - start[0]) * t, h.y + (internal ? Math.sin(t * Math.PI / 2) * rh * 0.3 * (1 - t) : 0), zBot]); }
+    for (const p of helixPts(h.x, h.y, rh, zBot, zTop, pitch, ccw)) M(CUT, p);
+    const l = moves[moves.length - 1];
+    M(CUT, [internal ? h.x : l.x + 1, internal ? h.y : l.y, l.z]);
+    M(RAPID, [moves[moves.length - 1].x, moves[moves.length - 1].y, retractZ]);
+  }
+  if (moves.length) { const l = moves[moves.length - 1]; M(RAPID, [l.x, l.y, safeZ]); }
+  return { moves };
+}
+
+// ---------------------------------------------------------------- 3D finishing
+function finishPrep(ctx, toolOverride) {
+  const { H, q, stock, tool } = ctx;
+  const Cl = offsetGrid(clMap(H, toolOverride || tool, q.radialLeave), q.axialLeave);
+  const slope = slopeDeg(Cl);
+  const { nx, ny } = Cl;
+  const lo = Number(q.minSlope) || 0, hi = q.maxSlope == null || q.maxSlope === '' ? 90 : Number(q.maxSlope);
+  const bottom = q.bottom ?? -Infinity, top = q.top ?? Infinity;
+  const domain = new Uint8Array(nx * ny);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const k = j * nx + i, c = Cl.data[k];
+    if (c <= NEG) continue;
+    const x = Cl.x0 + i * Cl.res, y = Cl.y0 + j * Cl.res;
+    if (!inRect(stock, x, y, 0)) continue;
+    if (slope[k] < lo - 1e-6 || slope[k] > hi + 1e-6) continue;
+    if (c < bottom - 1e-6 || c > top + 1e-6) continue;
+    domain[k] = 1;
+  }
+  const zAt = (x, y) => Math.max(sample(Cl, x, y), bottom);
+  const keep = (x, y) => maskAt(domain, Cl, x, y) === 1;
+  return { Cl, slope, domain, zAt, keep };
+}
+
+function rasterPasses(ctx, fp, angleDeg, zigzag) {
+  const { q } = ctx; const g = fp.Cl;
+  const a = angleDeg * Math.PI / 180, ux = Math.cos(a), uy = Math.sin(a), vx = -uy, vy = ux;
+  let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity;
+  for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++) {
+    if (!fp.domain[j * g.nx + i]) continue;
+    const x = g.x0 + i * g.res, y = g.y0 + j * g.res, u = x * ux + y * uy, v = x * vx + y * vy;
+    if (u < u0) u0 = u; if (u > u1) u1 = u; if (v < v0) v0 = v; if (v > v1) v1 = v;
+  }
+  const passes = [];
+  if (!isFinite(u0)) return passes;
+  const step = g.res * 0.5;
+  let line = 0;
+  for (let v = v0; v <= v1 + 1e-9; v += q.stepover, line++) {
+    const pts = [];
+    for (let u = u0; u <= u1 + 1e-9; u += step) pts.push([u * ux + v * vx, u * uy + v * vy]);
+    const runs = clipPolyline(pts, fp.keep, false);
+    const rev = zigzag && line % 2 === 1;
+    const list = rev ? runs.reverse() : runs;
+    for (const r of list) {
+      const p3 = with3(rev ? r.pts.reverse() : r.pts, fp.zAt);
+      passes.push({ pts: simplify(p3, q.tolerance), closed: false, entry: 'plunge', noReverse: !zigzag });
+    }
+  }
+  return passes;
+}
+
+function waterline(ctx, fp, levels, slopeMin, slopeMax, rampMode) {
+  const { q } = ctx; const g = fp.Cl;
+  const climb = q.direction !== 'conventional';
+  const mask = new Uint8Array(g.data.length);
+  const stock = ctx.stock;
+  const keep = (x, y) => {
+    if (!inRect(stock, x, y, ctx.tool.diameter / 2)) return false;
+    const i = Math.round((x - g.x0) / g.res), j = Math.round((y - g.y0) / g.res);
+    if (i < 0 || j < 0 || i >= g.nx || j >= g.ny) return false;
+    const s = fp.slope[j * g.nx + i];
+    return s >= slopeMin - 3 && s <= slopeMax + 1e-6;
+  };
+  const passes = [];
+  let zPrev = null;
+  for (const z of levels) {
+    // waterline = boundary of the region where the tool at height z would touch the part,
+    // traced on a distance field so vertical walls between grid nodes are handled safely
+    for (let k = 0; k < mask.length; k++) mask[k] = g.data[k] > z + 1e-6 ? 1 : 0;
+    const D = distanceTo(mask, g.nx, g.ny, g.res);
+    const fD = (x, y) => sampleArr(D, g, x, y);
+    for (const c of isoLoops(D, g, g.res * 0.5, g.res * 3)) {
+      const pts = orient(c.pts, fD, false, climb);
+      const runs = clipPolyline(densify(pts, g.res * 0.5, c.closed), keep, c.closed);
+      for (const r of runs) {
+        let p3;
+        if (rampMode && r.closed && zPrev != null) {
+          const L = polyLength([...r.pts, r.pts[0]]);
+          let s = 0;
+          p3 = r.pts.map((p, i) => { if (i) s += Math.hypot(p[0] - r.pts[i - 1][0], p[1] - r.pts[i - 1][1]); const zz = zPrev + (z - zPrev) * (s / L); return [p[0], p[1], Math.max(zz, fp.zAt(p[0], p[1]))]; });
+        } else p3 = with3(r.pts, z);
+        passes.push({ pts: simplify(p3, q.tolerance), closed: r.closed && !rampMode, entry: 'plunge', zTop: z, level: z });
+      }
+    }
+    zPrev = z;
+  }
+  return passes;
+}
+
+function surfaceDistance(fp) {
+  // Dijkstra over the domain, 8-neighbour, 3D edge length -> constant-scallop offsets.
+  const g = fp.Cl, { nx, ny, res } = g, N = nx * ny;
+  const dist = new Float32Array(N).fill(Infinity);
+  const heap = new MinHeap(N);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const k = j * nx + i;
+    if (!fp.domain[k]) continue;
+    let edge = i === 0 || j === 0 || i === nx - 1 || j === ny - 1;
+    if (!edge) edge = !fp.domain[k - 1] || !fp.domain[k + 1] || !fp.domain[k - nx] || !fp.domain[k + nx];
+    if (edge) { dist[k] = 0; heap.push(k, 0); }
+  }
+  const nb = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
+  while (heap.size) {
+    const [k, d] = heap.pop();
+    if (d > dist[k]) continue;
+    const i = k % nx, j = (k / nx) | 0;
+    for (const [di, dj] of nb) {
+      const ii = i + di, jj = j + dj;
+      if (ii < 0 || jj < 0 || ii >= nx || jj >= ny) continue;
+      const kk = jj * nx + ii;
+      if (!fp.domain[kk]) continue;
+      const dz = g.data[kk] - g.data[k];
+      const nd = d + Math.sqrt((di * di + dj * dj) * res * res + dz * dz);
+      if (nd < dist[kk]) { dist[kk] = nd; heap.push(kk, nd); }
+    }
+  }
+  for (let k = 0; k < N; k++) if (!fp.domain[k]) dist[k] = -1;
+  return dist;
+}
+
+class MinHeap {
+  constructor(cap) { this.k = new Int32Array(cap * 2 + 16); this.v = new Float32Array(cap * 2 + 16); this.size = 0; }
+  push(key, val) {
+    if (this.size >= this.k.length) { const k = new Int32Array(this.k.length * 2), v = new Float32Array(this.v.length * 2); k.set(this.k); v.set(this.v); this.k = k; this.v = v; }
+    let i = this.size++; this.k[i] = key; this.v[i] = val;
+    while (i > 0) { const p = (i - 1) >> 1; if (this.v[p] <= this.v[i]) break; this.swap(i, p); i = p; }
+  }
+  pop() {
+    const r = [this.k[0], this.v[0]];
+    this.size--; this.k[0] = this.k[this.size]; this.v[0] = this.v[this.size];
+    let i = 0;
+    for (;;) { const l = 2 * i + 1, rr = l + 1; let m = i; if (l < this.size && this.v[l] < this.v[m]) m = l; if (rr < this.size && this.v[rr] < this.v[m]) m = rr; if (m === i) break; this.swap(i, m); i = m; }
+    return r;
+  }
+  swap(a, b) { const tk = this.k[a]; this.k[a] = this.k[b]; this.k[b] = tk; const tv = this.v[a]; this.v[a] = this.v[b]; this.v[b] = tv; }
+}
+
+function scallopPasses(ctx, fp) {
+  const { q } = ctx; const g = fp.Cl;
+  const dist = surfaceDistance(fp);
+  let max = 0;
+  for (let k = 0; k < dist.length; k++) if (dist[k] > max) max = dist[k];
+  const fd = (x, y) => sampleArr(dist, g, x, y);
+  const climb = q.direction !== 'conventional';
+  const passes = [];
+  for (let d = q.stepover * 0.5; d < max; d += q.stepover) {
+    for (const c of isoLoops(dist, g, d, g.res * 3)) {
+      const pts = orient(c.pts, fd, false, climb);
+      for (const r of clipPolyline(densify(pts, g.res * 0.5, c.closed), fp.keep, c.closed))
+        passes.push({ pts: simplify(with3(r.pts, fp.zAt), q.tolerance), closed: r.closed, entry: 'plunge' });
+    }
+  }
+  return passes;
+}
+
+function domainCenter(fp, q) {
+  const g = fp.Cl;
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++) if (fp.domain[j * g.nx + i]) {
+    const x = g.x0 + i * g.res, y = g.y0 + j * g.res;
+    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+  }
+  const cx = q.centerX ?? (x0 + x1) / 2, cy = q.centerY ?? (y0 + y1) / 2;
+  const rmax = Math.max(...[[x0, y0], [x1, y0], [x0, y1], [x1, y1]].map(p => Math.hypot(p[0] - cx, p[1] - cy)));
+  return { cx: Number(cx), cy: Number(cy), rmax: isFinite(rmax) ? rmax : 0 };
+}
+
+function spiral(ctx, fp) {
+  const { q } = ctx; const { cx, cy, rmax } = domainCenter(fp, q);
+  const pts = [];
+  const res = fp.Cl.res * 0.5;
+  for (let th = 0, r = 0; r <= rmax; ) {
+    pts.push([cx + r * Math.cos(th), cy + r * Math.sin(th)]);
+    th += res / Math.max(r, res * 2);
+    r = q.stepover * th / (2 * Math.PI);
+  }
+  return clipPolyline(pts, fp.keep, false).map(r => ({ pts: simplify(with3(r.pts, fp.zAt), q.tolerance), closed: false, entry: 'plunge' }));
+}
+
+function radial(ctx, fp) {
+  const { q } = ctx; const { cx, cy, rmax } = domainCenter(fp, q);
+  const step = Math.max(0.1, Number(q.angleStep) || 2), r0 = Number(q.innerRadius) || 0;
+  const passes = [];
+  let n = 0;
+  for (let a = 0; a < 360 - 1e-6; a += step, n++) {
+    const t = a * Math.PI / 180, pts = [];
+    for (let r = r0; r <= rmax; r += fp.Cl.res * 0.5) pts.push([cx + r * Math.cos(t), cy + r * Math.sin(t)]);
+    if (n % 2) pts.reverse();
+    for (const r of clipPolyline(pts, fp.keep, false)) passes.push({ pts: simplify(with3(r.pts, fp.zAt), q.tolerance), closed: false, entry: 'plunge' });
+  }
+  return passes;
+}
+
+function morphedSpiral(ctx, fp) {
+  const { q } = ctx; const g = fp.Cl;
+  const { cx, cy, rmax } = domainCenter(fp, q);
+  const NA = 360, Rb = new Float32Array(NA);
+  for (let a = 0; a < NA; a++) {
+    const t = a / NA * 2 * Math.PI;
+    let far = 0;
+    for (let r = 0; r <= rmax; r += g.res * 0.5) if (fp.keep(cx + r * Math.cos(t), cy + r * Math.sin(t))) far = r;
+    Rb[a] = far;
+  }
+  const maxR = Math.max(...Rb);
+  const turns = Math.max(1, Math.ceil(maxR / q.stepover));
+  const total = turns * 2 * Math.PI;
+  const pts = [];
+  for (let phi = 0; phi <= total; ) {
+    const ai = ((phi / (2 * Math.PI)) * NA) % NA, a0 = Math.floor(ai), a1 = (a0 + 1) % NA, f = ai - a0;
+    const rb = Rb[a0] * (1 - f) + Rb[a1] * f;
+    const r = rb * (1 - phi / total);
+    pts.push([cx + r * Math.cos(phi), cy + r * Math.sin(phi)]);
+    phi += (g.res * 0.5) / Math.max(r, g.res * 2);
+  }
+  return clipPolyline(pts, fp.keep, false).map(r => ({ pts: simplify(with3(r.pts, fp.zAt), q.tolerance), closed: false, entry: 'plunge' }));
+}
+
+function pencil(ctx) {
+  const { H, tool, q } = ctx;
+  const R = tool.diameter / 2, delta = R * 0.5;
+  const fp = finishPrep(ctx);
+  const big = clMap(H, { ...tool, type: 'ball', diameter: tool.diameter + 2 * delta }, q.radialLeave);
+  const g = fp.Cl, { nx, ny } = g;
+  const thr = Number(q.threshold) > 0 ? Number(q.threshold) : Math.max(0.01, 0.015 * tool.diameter);
+  const mask = new Uint8Array(nx * ny);
+  for (let k = 0; k < mask.length; k++) {
+    if (!fp.domain[k] || big.data[k] <= NEG) continue;
+    const th = Math.min(80, fp.slope[k]) * Math.PI / 180;
+    const ind = (big.data[k] - (fp.Cl.data[k] - q.axialLeave)) - delta * (1 / Math.cos(th) - 1);
+    if (ind > thr) mask[k] = 1;
+  }
+  const S = signedDistance(mask, nx, ny, g.res);
+  const passes = [];
+  const n = Math.max(1, Math.round(Number(q.passes) || 1));
+  for (let i = 0; i < n; i++) {
+    const lvl = i === 0 ? 0 : -i * q.stepover;
+    for (const c of isoLoops(S, g, lvl, g.res * 4))
+      for (const r of clipPolyline(densify(c.pts, g.res * 0.5, c.closed), fp.keep, c.closed))
+        passes.push({ pts: simplify(with3(r.pts, fp.zAt), q.tolerance), closed: r.closed, entry: 'plunge' });
+  }
+  if (!passes.length) ctx.warn.push('No concave corners found for pencil with this tool');
+  return { passes, cl: fp.Cl, stayDown: q.stayDown, ordered: 'nn' };
+}
+
+function flatOps(ctx, full) {
+  const { H, q, stock } = ctx;
+  const Cl = offsetGrid(clMap(H, ctx.tool, q.radialLeave), 0);
+  const g = Cl, { nx, ny } = g;
+  const climb = q.direction !== 'conventional';
+  const passes = [];
+  const lv = flatLevels(H).filter(f => (q.bottom == null || f.z >= q.bottom - 1e-3) && (q.top == null || f.z <= q.top + 1e-3));
+  if (!lv.length) ctx.warn.push('No flat areas detected');
+  for (const f of lv) {
+    const region = new Uint8Array(nx * ny);
+    let any = false;
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const k = j * nx + i, c = Cl.data[k];
+      if (c <= NEG || Math.abs(c - f.z) > 0.005) continue;
+      if (!inRect(stock, g.x0 + i * g.res, g.y0 + j * g.res, 0)) continue;
+      region[k] = 1; any = true;
+    }
+    if (!any) continue;
+    const B = signedDistance(region, nx, ny, g.res);
+    let max = 0; for (let k = 0; k < B.length; k++) if (B[k] > max) max = B[k];
+    const fB = (x, y) => sampleArr(B, g, x, y);
+    const count = full ? Infinity : Math.max(1, Math.round(Number(q.passes) || 1));
+    const offs = [];
+    for (let d = g.res * 0.5, i = 0; d <= max && i < count; d += q.stepover, i++) offs.push(d);
+    if (full) offs.reverse();
+    for (const d of offs) for (const c of isoLoops(B, g, d, g.res * 3))
+      passes.push({ pts: with3(orient(simplify(c.pts, 0.005), fB, false, climb), f.z + q.axialLeave), closed: c.closed, entry: 'plunge', zTop: f.z + 1 });
+  }
+  return { passes, cl: offsetGrid(Cl, q.axialLeave), stayDown: q.stayDown, ordered: full ? 'as-is' : 'nn' };
+}
+
+// ---------------------------------------------------------------- dispatcher
+export function runStrategy(type, ctx) {
+  const { q, part, stock } = ctx;
+  switch (type) {
+    case 'face': return face(ctx);
+    case 'adaptive2d': return clearing(ctx, 'adaptive', false);
+    case 'adaptive': return clearing(ctx, 'adaptive', false);
+    case 'pocket2d': return clearing(ctx, 'pocket', true);
+    case 'pocket': return clearing(ctx, 'pocket', false);
+    case 'contour2d': return contour2d(ctx);
+    case 'slot': { const top = q.top ?? stock.zmax; return pathPasses(ctx, () => top - (Number(q.depth) || 1), top); }
+    case 'trace': { const top = q.top ?? stock.zmax; return pathPasses(ctx, () => top - (Number(q.depth) || 0), top); }
+    case 'engrave': return chamfer2d(ctx, true);
+    case 'chamfer2d': return chamfer2d(ctx, false);
+    case 'drill': return drill(ctx);
+    case 'bore': return bore(ctx);
+    case 'circular': return circular(ctx);
+    case 'thread': return thread(ctx);
+    case 'parallel': { const fp = finishPrep(ctx); return { passes: rasterPasses(ctx, fp, Number(q.angle) || 0, q.zigzag !== false), cl: fp.Cl, stayDown: q.stayDown, ordered: 'as-is' }; }
+    case 'scallop': { const fp = finishPrep(ctx); return { passes: scallopPasses(ctx, fp), cl: fp.Cl, stayDown: q.stayDown, ordered: 'nn' }; }
+    case 'contour': case 'ramp': {
+      const fp = finishPrep(ctx, null);
+      const top = q.top ?? part.zmax, bottom = q.bottom ?? part.zmin;
+      const levels = levelsFrom(top, bottom, q.stepdown);
+      const passes = waterline(ctx, fp, levels, Number(q.minSlope) || 0, q.maxSlope == null ? 90 : Number(q.maxSlope), type === 'ramp');
+      return { passes, cl: fp.Cl, stayDown: q.stayDown, ordered: 'level' };
+    }
+    case 'steepShallow': {
+      const t = Number(q.threshold) || 40;
+      const fpS = finishPrep({ ...ctx, q: { ...q, minSlope: 0, maxSlope: t + 2 } });
+      const shallow = q.shallowMode === 'parallel' ? rasterPasses(ctx, fpS, 45, true) : scallopPasses(ctx, fpS);
+      const fpA = finishPrep({ ...ctx, q: { ...q, minSlope: 0, maxSlope: 90 } });
+      const levels = levelsFrom(q.top ?? part.zmax, q.bottom ?? part.zmin, q.stepdown);
+      const steep = waterline(ctx, fpA, levels, t, 90, false);
+      return { passes: [...shallow, ...steep], cl: fpA.Cl, stayDown: q.stayDown, ordered: 'nn' };
+    }
+    case 'pencil': return pencil(ctx);
+    case 'horizontal': return flatOps(ctx, false);
+    case 'flat': return flatOps(ctx, true);
+    case 'spiral': { const fp = finishPrep(ctx); return { passes: spiral(ctx, fp), cl: fp.Cl, stayDown: q.stayDown, ordered: 'as-is' }; }
+    case 'radial': { const fp = finishPrep(ctx); return { passes: radial(ctx, fp), cl: fp.Cl, stayDown: q.stayDown, ordered: 'as-is' }; }
+    case 'morphedSpiral': { const fp = finishPrep(ctx); return { passes: morphedSpiral(ctx, fp), cl: fp.Cl, stayDown: q.stayDown, ordered: 'as-is' }; }
+    case 'project': {
+      const fp = finishPrep({ ...ctx, q: { ...q, minSlope: 0, maxSlope: 90 } });
+      return pathPasses(ctx, (x, y) => { const z = sample(fp.Cl, x, y); return (z > NEG ? z : stock.zmax) - (Number(q.depth) || 0); }, null);
+    }
+    default: throw new Error(`Unknown operation type: ${type}`);
+  }
+}
