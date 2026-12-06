@@ -26,6 +26,16 @@ npm install     # also generates the demo part + demo machine in samples/
 npm start       # → http://localhost:5173
 ```
 
+### Desktop app (.exe)
+
+```bash
+npm run dist    # → dist/AI-CAM-1.0.0-portable.exe (single file, no install)
+npm run app     # run the desktop window without packaging
+```
+
+The portable .exe unpacks itself on launch, so the first start takes a few seconds. It is unsigned, so Windows SmartScreen may ask you to confirm with *More info → Run anyway*.
+Claude Code and/or Codex must still be installed and signed in on the PC.
+
 Requires Node.js 20+. The server listens on `127.0.0.1` only. It rejects requests from other websites, so no one else can use your AI login through it.
 
 ## Workflow

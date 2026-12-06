@@ -2,20 +2,58 @@
   "name": "ai-cam",
   "version": "1.0.0",
   "description": "AI-assisted CAM for CNC machines using Claude / ChatGPT subscriptions via their CLIs",
-  "main": "server/index.js",
+  "main": "electron/main.js",
   "scripts": {
     "test": "node scripts/make-sample.mjs && node test/engine.test.mjs && node test/post.test.mjs && node test/gouge.test.mjs",
     "start": "node server/index.js",
     "postinstall": "node scripts/make-sample.mjs && node scripts/make-sample-machine.mjs",
-    "samples": "node scripts/make-sample.mjs && node scripts/make-sample-machine.mjs"
+    "samples": "node scripts/make-sample.mjs && node scripts/make-sample-machine.mjs",
+    "app": "electron .",
+    "dist": "node scripts/make-icon.mjs && npm run samples && node scripts/prepare-dist.mjs && electron-builder --win portable --x64"
   },
   "keywords": [],
-  "author": "",
-  "license": "ISC",
+  "author": "AI CAM",
+  "license": "UNLICENSED",
   "type": "module",
   "dependencies": {
     "express": "^5.3.0",
     "occt-import-js": "^0.0.23",
     "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0"
+  },
+  "productName": "AI CAM",
+  "private": true,
+  "build": {
+    "appId": "app.aicam.desktop",
+    "productName": "AI CAM",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "**/*",
+      "!test/**",
+      "!scripts/**",
+      "!dist/**",
+      "!.claude/**",
+      "!README.md",
+      "!**/*.map"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.png"
+    },
+    "portable": {
+      "artifactName": "AI-CAM-${version}-portable.exe"
+    }
   }
 }

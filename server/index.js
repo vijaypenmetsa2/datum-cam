@@ -15,6 +15,8 @@ app.use('/api', (req, res, next) => {
 app.use(express.json({ limit: '80mb' }));
 
 app.use('/', express.static(path.join(root, 'public')));
+// packaged app: Three.js addons are copied to vendor/three-addons (see scripts/prepare-dist.mjs)
+app.use('/vendor/three/examples/jsm', express.static(path.join(root, 'vendor', 'three-addons')));
 app.use('/vendor/three', express.static(path.join(root, 'node_modules', 'three')));
 app.use('/samples', express.static(path.join(root, 'samples')));
 app.use('/vendor/occt', express.static(path.join(root, 'node_modules', 'occt-import-js', 'dist')));
@@ -36,7 +38,18 @@ app.post('/api/ai/ask', async (req, res) => {
   }
 });
 
-const port = Number(process.env.PORT) || 5173;
-app.listen(port, '127.0.0.1', () => {
-  console.log(`AI CAM running at http://localhost:${port}`);
-});
+// Start on `port`; if it is taken, fall back to any free port. Resolves to the port used.
+export function startServer(port = Number(process.env.PORT) || 5173) {
+  return new Promise((resolve, reject) => {
+    const srv = app.listen(port, '127.0.0.1', () => resolve(srv.address().port));
+    srv.on('error', e => {
+      if (e.code === 'EADDRINUSE' && port !== 0) startServer(0).then(resolve, reject);
+      else reject(e);
+    });
+  });
+}
+
+// `npm start` / `node server/index.js`
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  startServer().then(p => console.log(`AI CAM running at http://localhost:${p}`));
+}
