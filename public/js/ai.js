@@ -18,6 +18,35 @@ export async function askAI({ provider, prompt, images = [], json = true, model 
   return data;
 }
 
+// Live AI call: onEvent gets {type:'status'|'progress', ...}; abort with signal.
+export async function streamAI({ provider, prompt, images = [], model, onEvent = () => {}, signal }) {
+  const r = await fetch('/api/ai/stream', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider, prompt, images, model }), signal,
+  });
+  if (!r.ok || !r.body) throw new Error(`AI request failed (${r.status})`);
+  const reader = r.body.getReader(), dec = new TextDecoder();
+  let buf = '', final = null;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i); buf = buf.slice(i + 1);
+      if (!line.trim()) continue;
+      const ev = JSON.parse(line);
+      if (ev.type === 'done' || ev.type === 'error') final = ev; else onEvent(ev);
+    }
+  }
+  if (!final) throw Object.assign(new Error('Cancelled'), { cancelled: true });
+  if (final.type === 'error') throw Object.assign(new Error(final.error), { cancelled: final.cancelled });
+  return final;
+}
+
+// Asks the model to narrate its progress so the app can show live status updates.
+export const STATUS_RULE = `Before the JSON, write 3-8 short progress lines (no braces), each on its own line starting with "STATUS: " describing what you are checking or deciding, e.g. "STATUS: Found 4 through holes, planning drilling". Then output the JSON object.`;
+
 const opCatalog = () => Object.entries(OPS).map(([k, o]) =>
   `- ${k} (${o.name}, ${o.group}): ${o.desc}. Tool types: ${o.tools.join('/')}. Params: ${o.params.filter(p => p.type !== 'points').map(p => p.key + (p.options ? `[${p.options.join('|')}]` : '')).join(', ')}`).join('\n');
 
@@ -30,7 +59,8 @@ Measured upward-facing flat surfaces (largest first; z height, total area, XY ex
 ${JSON.stringify(stats.surfaces || [])}
 User notes: ${notes || '(none)'}
 
-Identify the machine and work out where the cutting tool can reach. Return ONLY a JSON object:
+Identify the machine and work out where the cutting tool can reach. ${STATUS_RULE}
+JSON format:
 {
   "machineName": string, "machineType": "router" | "mill" | "desktop mill" | "other",
   "confidence": number (0-1),
@@ -66,7 +96,8 @@ ${opCatalog()}
 
 Rules: order operations as they should run (facing, roughing, rest/semi-finish, finishing, drilling/holes, chamfer). Choose tools that physically fit the features (tool radius vs. internal corners & hole sizes; flute length vs. depth). Respect machine limits (stepdown <= maxDOC, stepover <= maxWOC, slotting depth <= maxSlotDepth, rpm/feeds in range). Leave stock on roughing when finishing follows. Keep it practical for the machine type.
 
-Return ONLY JSON:
+${STATUS_RULE}
+JSON format:
 {"summary": string, "setupNotes": string (workholding, zeroing, warnings),
  "newTools": [ {"id":"N1","number":int,"type":..., "diameter":mm, "flutes":int, "fluteLength":mm, "cornerRadius"?:mm, "angle"?:deg, "name":string} ],
  "operations": [ {"type": one of [${Object.keys(OPS).join(', ')}], "name": string, "toolId": string, "params": {...}, "feeds": {"rpm":int,"feed":mm/min,"plunge":mm/min,"ramp":mm/min,"coolant":"off"|"mist"|"flood"|"air"}, "reason": string } ],
@@ -86,7 +117,8 @@ ${history.map(h => `${h.role.toUpperCase()}: ${h.text}`).join('\n') || '(none)'}
 
 USER: ${message}
 
-Reply with ONLY JSON:
+${STATUS_RULE}
+JSON format:
 {"reply": string (concise, practical machinist advice),
  "actions": [ // optional, only if the user asked for changes
    {"action":"update","id":opId,"name"?:string,"toolId"?:string,"params"?:{...},"feeds"?:{...}},
@@ -97,4 +129,41 @@ Reply with ONLY JSON:
    {"action":"machine","limits":{...}}
  ]}
 Never exceed machine limits. Material options: ${Object.keys(MATERIALS).join(', ')}.`;
+}
+
+export function machineDescribePrompt({ description }) {
+  return `You are a CNC machine expert configuring CAM software from the user's description of their machine.
+USER'S DESCRIPTION: "${description}"
+
+Work out the machine (e.g. PrintNC, Shapeoko, Onefinity, X-Carve, LowRider, Avid, Tormach, Sherline, Langmuir...), its usable travel, frame rigidity, typical spindle, controller, and sensible safe cutting limits. If the user gave travel or controller, use their numbers exactly. ${STATUS_RULE}
+JSON format:
+{
+  "machineName": string, "machineType": "router"|"mill"|"desktop mill"|"other", "confidence": number (0-1),
+  "travel": {"x": mm, "y": mm, "z": mm},
+  "suggestedLimits": {"maxFeedXY": mm/min, "maxFeedZ": mm/min, "rapid": mm/min, "minRPM": number, "maxRPM": number,
+     "maxDOC": mm, "maxDOCxD": number, "maxWOC": mm, "maxSlotDepth": mm, "maxSlotDepthxD": number, "maxToolDiameter": mm,
+     "controller": "grbl"|"grblHAL"|"linuxcnc"|"mach"|"uccnc"|"fanuc"|"haas"|"marlin"},
+  "toolChange": string,   // one or two sentences: how tool changes work on this machine/controller
+  "notes": string         // assumptions and what the user should double-check
+}
+Limits are for typical aluminium/wood work with carbide tools on this machine; be realistic about rigidity.`;
+}
+
+export function fixPrompt({ op, problem, context }) {
+  return `You are the CAM expert inside a 3-axis CAM app. One toolpath operation FAILED to generate a usable toolpath. Fix it.
+FAILED OPERATION: ${JSON.stringify(op)}
+PROBLEM: ${problem}
+SETUP CONTEXT (part features, stock, tools, machine limits, other operations): ${JSON.stringify(context)}
+
+AVAILABLE OPERATION TYPES:
+${opCatalog()}
+
+Typical fixes: pick a tool that fits (smaller than the holes/pockets it must enter), change heights so the region exists, switch hole selection, change the operation type, add a suitable tool, or delete the operation if it is not needed. Heights are absolute Z in the part frame. ${STATUS_RULE}
+JSON format:
+{"reply": string (one or two plain-English sentences on what was wrong and what you changed),
+ "actions": [ {"action":"update","id":"${op.id}","toolId"?:string,"params"?:{...},"feeds"?:{...},"name"?:string},
+              {"action":"addTool","tool":{"id":"N1","number":int,"type":...,"diameter":...,"flutes":...,"name":...}},
+              {"action":"add","op":{"type":...,"name":...,"toolId":...,"params":{...}},"after":"${op.id}"},
+              {"action":"delete","id":"${op.id}"} ]}
+If you add a tool and want the operation to use it, set "toolId" to the new tool's id (e.g. "N1").`;
 }

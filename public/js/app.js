@@ -5,7 +5,7 @@ import { OPS, GROUPS, opDefaults } from './ops.js';
 import { DEFAULT_TOOLS, TOOL_TYPES, MATERIALS, calcFeeds, clampFeeds, toolLabel } from './tools.js';
 import { POSTS, postProcess, estimateTime, bounds as moveBounds } from './post.js';
 import { StockSim, Timeline } from './sim.js';
-import { aiStatus, askAI, machinePrompt, planPrompt, chatPrompt } from './ai.js';
+import { aiStatus, askAI, streamAI, machinePrompt, machineDescribePrompt, planPrompt, chatPrompt, fixPrompt } from './ai.js';
 import { buildHeightmap, sample, NEG } from './cam/field.js';
 import { icon } from './icons.js';
 import * as store from './store.js';
@@ -42,9 +42,20 @@ const viewer = new Viewer($('#viewport'));
 const markers = new THREE.Group(); viewer.setupGroup.add(markers);
 
 // ------------------------------------------------------------------ worker
-const worker = new Worker('/js/cam/worker.js', { type: 'module' });
-let reqId = 0; const pending = new Map();
-worker.onmessage = e => { const p = pending.get(e.data.id); if (!p) return; pending.delete(e.data.id); e.data.ok ? p.resolve(e.data) : p.reject(new Error(e.data.error)); };
+let worker, reqId = 0; const pending = new Map();
+function startWorker() {
+  worker = new Worker('/js/cam/worker.js', { type: 'module' });
+  worker.onmessage = e => { const p = pending.get(e.data.id); if (!p) return; pending.delete(e.data.id); e.data.ok ? p.resolve(e.data) : p.reject(new Error(e.data.error)); };
+}
+startWorker();
+// Stop whatever toolpath is being computed right now (used by Cancel).
+function cancelWork() {
+  worker.terminate();
+  for (const p of pending.values()) p.reject(Object.assign(new Error('Cancelled'), { cancelled: true }));
+  pending.clear();
+  startWorker();
+  workerVersion = -1;
+}
 const work = (cmd, data, transfer) => new Promise((resolve, reject) => { const id = ++reqId; pending.set(id, { resolve, reject }); worker.postMessage({ id, cmd, ...data }, transfer || []); });
 let modelVersion = 0, workerVersion = -1;
 async function ensureWorkerModel() {
@@ -132,8 +143,8 @@ const RIBBON = [
   { label: '2D', ops: ['face', 'adaptive2d', 'pocket2d', 'contour2d'], more: '2D' },
   { label: 'DRILLING', ops: ['drill', 'bore', 'thread'], more: 'Drilling' },
   { label: '3D', ops: ['adaptive', 'steepShallow', 'parallel', 'scallop', 'contour'], more: '3D' },
-  { label: 'AI', items: [{ icon: 'ai', text: 'AI Plan', ai: true, act: () => openPlanDialog() }, { icon: 'chat', text: 'Assistant', ai: true, act: () => toggleChat() }] },
-  { label: 'ACTIONS', items: [{ icon: 'generate', text: 'Generate', act: () => generateAll() }, { icon: 'simulate', text: 'Simulate', act: () => startSim() }, { icon: 'post', text: 'Post', act: () => openPostDialog() }] },
+  { label: 'AI', items: [{ icon: 'ai', text: 'AI Toolpaths', ai: true, act: () => openPlanDialog() }, { icon: 'chat', text: 'Assistant', ai: true, act: () => toggleChat() }] },
+  { label: 'ACTIONS', items: [{ icon: 'generate', text: 'Generate', act: () => generateAll() }, { icon: 'simulate', text: 'Simulate All', act: () => startSim() }, { icon: 'post', text: 'Post', act: () => openPostDialog() }] },
   { label: 'MANAGE', items: [{ icon: 'tools', text: 'Tools', act: () => openToolDialog() }] },
 ];
 function buildRibbon() {
@@ -206,11 +217,13 @@ function renderTree() {
       loadPartFile(new File([await r.blob()], 'demo-part.stl'), { units: 'mm' });
     };
   }
-  t.insertAdjacentHTML('beforeend', `<div class="section">OPERATIONS (${state.ops.length})</div>`);
+  const tot = totalTime();
+  t.insertAdjacentHTML('beforeend', `<div class="section ops-head"><span>OPERATIONS (${state.ops.length})</span>${tot.ops ? `<span class="ct" title="Total machining time for all operations">⏱ ${fmtTime(tot.seconds)}</span>` : ''}</div>`);
+  if (tot.ops) { const b = document.createElement('button'); b.className = 'cta'; b.innerHTML = icon('simulate', 15) + 'Simulate all operations'; b.onclick = () => startSim(); t.appendChild(b); }
   if (!state.ops.length) t.insertAdjacentHTML('beforeend', '<div class="empty">Add toolpaths from the ribbon, or let AI Plan build them.</div>');
   state.ops.forEach((op, i) => {
     const tool = toolById(op.toolId);
-    const st = op.status === 'ok' ? (op.warnings?.length ? 'warn' : 'ok') : op.status === 'running' ? 'run' : op.status === 'error' ? 'err' : '';
+    const st = op.status === 'ok' ? (!op.moves?.length ? 'err' : op.warnings?.length ? 'warn' : 'ok') : (op.status === 'running' || op.status === 'fixing') ? 'run' : op.status === 'error' ? 'err' : '';
     const n = node(`<i class="state ${st}"></i>${icon(OPS[op.type]?.icon, 16, 'type')}<span class="nm">${esc(op.name)}</span><span class="meta">T${tool?.number ?? '?'}</span>
       <span class="acts"><button class="ghost" data-a="eye" title="Show/hide">${icon(op.visible === false ? 'eyeOff' : 'eye', 15)}</button><button class="ghost" data-a="up" title="Move up">${icon('up', 15)}</button><button class="ghost" data-a="down" title="Move down">${icon('down', 15)}</button><button class="ghost" data-a="dup" title="Duplicate">${icon('copy', 15)}</button><button class="ghost" data-a="del" title="Delete">${icon('trash', 15)}</button></span>`,
     1, state.selected === op.id, () => select(op.id), 'op');
@@ -310,7 +323,7 @@ function renderOpProps(P, op) {
     <div class="props-title">${icon(def.icon, 20)}<input id="opName" value="${esc(op.name)}" /></div>
     <div class="tabs">${tabs.map(t => `<div class="tab ${t === tab ? 'on' : ''}" data-t="${t}">${t}</div>`).join('')}</div>
     <div class="props-body">${body}${reason}${info}${warns}</div>
-    <div class="props-actions"><button class="primary" id="genOne">${icon('generate', 15)}Generate</button><button id="simOne">${icon('simulate', 15)}Simulate</button><button id="aiOne" title="Ask AI to review and tune this operation">${icon('ai', 15)}AI tune</button></div>`;
+    <div class="props-actions"><button class="primary" id="genOne">${icon('generate', 15)}Generate</button><button id="simOne" title="Simulates this operation starting from the stock left by the operations before it">${icon('simulate', 15)}Simulate this</button><button id="aiOne" title="Ask AI to review and tune this operation">${icon('ai', 15)}AI tune</button></div>`;
   binds.forEach(b => b(P));
   P.querySelectorAll('.tab').forEach(t => t.onclick = () => { propTab[op.id] = t.dataset.t; renderProps(); });
   P.querySelector('#opName').onchange = e => { op.name = e.target.value; renderTree(); persistSoon(); };
@@ -368,7 +381,8 @@ function renderSetupProps(P) {
       <div class="stat"><span>Material to remove</span><span>${(sum.approxRemovalVolume_mm3 / 1000).toFixed(1)} cm³</span></div>` : '<div style="color:var(--muted)">Analysing…</div>'}
     </div>` : `<div class="box">No part loaded. <button id="impBtn" class="primary" style="margin-top:8px">${icon('upload', 15)}Import part</button></div>`}
   </div>
-  <div class="props-actions"><button class="primary" id="planBtn">${icon('ai', 15)}AI Plan toolpaths</button></div>`;
+  ${(() => { const t = totalTime(); return t.ops ? `<div class="box" style="margin:0 14px 10px"><h4>PROGRAM</h4><div class="stat"><span>Total cycle time</span><b class="ct">${fmtTime(t.seconds)}</b></div><div class="stat"><span>Operations</span><span>${t.ops}</span></div><div class="stat"><span>Tool changes</span><span>${t.toolChanges}</span></div><button id="simAllBtn" style="margin-top:8px;width:100%;justify-content:center">${icon('simulate', 15)}Simulate all</button></div>` : ''; })()}
+  <div class="props-actions"><button class="primary" id="planBtn">${icon('ai', 15)}Generate AI toolpaths</button></div>`;
   const on = (id, fn) => { const el = P.querySelector(id); if (el) el.onchange = () => { fn(el.value); setupChanged(); }; };
   on('#sMat', v => { state.material = v; });
   on('#sMode', v => { s.mode = v; });
@@ -380,6 +394,7 @@ function renderSetupProps(P) {
   P.querySelectorAll('[data-r]').forEach(b => b.onclick = () => { const r = [...state.part.rotation]; r[+b.dataset.r] = (r[+b.dataset.r] + 90) % 360; reorientPart({ rotation: r }); });
   const ib = P.querySelector('#impBtn'); if (ib) ib.onclick = importPart;
   P.querySelector('#planBtn').onclick = openPlanDialog;
+  const sm = P.querySelector('#simAllBtn'); if (sm) sm.onclick = () => startSim();
 }
 
 function renderMachineProps(P) {
@@ -551,11 +566,12 @@ function deleteOp(id) {
 }
 
 let genChain = Promise.resolve();
-function generateOp(op) {
-  genChain = genChain.then(() => doGenerate(op)).catch(() => {});
+function generateOp(op, opts) {
+  genChain = genChain.then(() => doGenerate(op, opts)).catch(() => {});
   return genChain;
 }
-async function doGenerate(op) {
+const failed = op => op.status === 'error' || (op.status === 'ok' && !op.moves?.length);
+async function doGenerate(op, { noFix = false } = {}) {
   if (!state.ops.includes(op)) return;
   const tool = toolById(op.toolId);
   if (!tool) { op.status = 'error'; op.error = 'Tool not found in library'; renderTree(); return; }
@@ -575,25 +591,101 @@ async function doGenerate(op) {
     viewer.setToolpath(op.id, r.moves, { visible: op.visible !== false, selected: state.selected === op.id });
     status(`${op.name}: ${op.stats.moves.toLocaleString()} moves, ${fmtTime(est.seconds)}`);
   } catch (e) {
+    if (e.cancelled) { op.status = 'pending'; renderTree(); return; }
     op.status = 'error'; op.error = e.message; console.error(e);
-    status(`${op.name} failed`); toast(`${op.name}: ${e.message.split('\n')[0]}`, 'err');
+    status(`${op.name} failed`);
   }
   renderTree(); if (state.selected === op.id) renderProps();
   updateTotals(); persistSoon();
+  if (!noFix && failed(op)) scheduleFix([op]);
 }
-async function generateAll() {
+// Generate every operation with a progress bar; failed ones are handed to the AI to fix.
+async function generateAll(panel) {
   if (!state.part) return toast('Import a part first', 'warn');
   if (!state.ops.length) return toast('No operations yet — add some or use AI Plan', 'warn');
-  busy('Generating toolpaths');
-  for (const op of state.ops) await generateOp(op);
-  busy(null);
-  toast('All toolpaths generated', 'ok');
+  const own = !panel;
+  panel = panel || new TaskPanel('Generating toolpaths', { cancel: true });
+  const ops = state.ops.slice();
+  const t0 = performance.now();
+  panel.phase('Calculating toolpaths', { from: panel.pos, to: own ? 0.9 : 0.92, expectedMs: ops.length * 1500 });
+  for (const [i, op] of ops.entries()) {
+    if (panel.cancelled) break;
+    panel.status(`Calculating ${op.name} (${i + 1}/${ops.length})`);
+    panel.setFraction(i / ops.length, ((performance.now() - t0) / Math.max(1, i)) * (ops.length - i));
+    await generateOp(op, { noFix: true });
+    if (op.status === 'ok' && op.stats) panel.status(`✓ ${op.name} — ${fmtTime(op.stats.seconds)}`, 'ok');
+    else if (failed(op)) panel.status(`✗ ${op.name} failed`, 'bad');
+  }
+  if (!panel.cancelled) {
+    const bad = state.ops.filter(failed);
+    if (bad.length && state.autoFix !== false) await runFixQueue(bad, panel);
+  }
+  const total = totalTime();
+  if (own) {
+    if (panel.cancelled) { panel.close(); toast('Stopped — some toolpaths were not generated', 'warn'); }
+    else panel.finish(`All toolpaths ready · total cycle time ${fmtTime(total.seconds)}`);
+  }
+  return total;
+}
+
+function totalTime() {
+  const done = state.ops.filter(o => o.status === 'ok' && o.stats);
+  let changes = 0, last = null;
+  for (const o of done) { if (last !== null && o.toolId !== last) changes++; last = o.toolId; }
+  return { seconds: done.reduce((a, o) => a + o.stats.seconds, 0), ops: done.length, toolChanges: changes, tools: new Set(done.map(o => o.toolId)).size };
+}
+
+// ---------------------------------------------------------------- AI auto-fix of failed operations
+const fixQueue = new Set(); let fixing = false;
+function scheduleFix(ops) {
+  if (state.autoFix === false) return;
+  ops.forEach(o => { if ((o._fixTries || 0) < 2) fixQueue.add(o); });
+  if (!fixing && fixQueue.size) runFixQueue([], null);
+}
+async function runFixQueue(ops, panel) {
+  ops.forEach(o => { if ((o._fixTries || 0) < 2) fixQueue.add(o); });
+  if (!fixQueue.size) return;
+  fixing = true;
+  const own = !panel;
+  panel = panel || new TaskPanel('Vanguard AI is fixing a failed toolpath', { cancel: true });
+  while (fixQueue.size && !panel.cancelled) {
+    const op = fixQueue.values().next().value; fixQueue.delete(op);
+    if (!state.ops.includes(op) || !failed(op)) continue;
+    while ((op._fixTries || 0) < 2 && failed(op) && !panel.cancelled && state.ops.includes(op)) {
+      op._fixTries = (op._fixTries || 0) + 1;
+      const problem = op.status === 'error' ? (op.error || 'error') : `Generated 0 moves. Warnings: ${(op.warnings || []).join('; ') || 'none'}`;
+      op.status = 'fixing'; renderTree();
+      panel.status(`AI is fixing “${op.name}” (attempt ${op._fixTries})`);
+      try {
+        const r = await runAI(panel, { kind: 'fix', title: `Fixing ${op.name}`, prompt: fixPrompt({ op: { id: op.id, type: op.type, name: op.name, toolId: op.toolId, tool: toolById(op.toolId), params: op.params, feeds: op.feeds }, problem, context: chatContext() }) });
+        const j = r.json;
+        if (!j) throw new Error('AI did not return JSON');
+        const { done, touched } = applyActions(j.actions || [], { generate: false });
+        panel.status(j.reply || done.join(', '), 'ai');
+        for (const t of touched) await generateOp(t, { noFix: true });
+        if (!state.ops.includes(op)) { panel.status(`Removed “${op.name}” (not needed)`, 'ok'); break; }
+        if (!failed(op)) { op.reason = `Auto-fixed by AI: ${j.reply || ''}`; panel.status(`✓ ${op.name} fixed`, 'ok'); }
+        else op.status = op.moves ? 'ok' : 'error';
+      } catch (e) {
+        if (e.cancelled || panel.cancelled) break;
+        op.status = 'error'; panel.status(`Could not fix ${op.name}: ${e.message}`, 'bad');
+      }
+      renderTree(); if (state.selected === op.id) renderProps();
+    }
+    if (failed(op) && state.ops.includes(op)) { op.status = op.moves ? 'ok' : 'error'; renderTree(); }
+  }
+  fixing = false;
+  if (own) {
+    const still = state.ops.filter(failed);
+    if (panel.cancelled) panel.close();
+    else panel.finish(still.length ? `${still.length} operation(s) still need attention` : 'Fixed · total cycle time ' + fmtTime(totalTime().seconds));
+  }
 }
 
 function updateTotals() {
   const done = state.ops.filter(o => o.status === 'ok' && o.stats);
   const total = done.reduce((a, o) => a + o.stats.seconds, 0);
-  $('#cycleTime').textContent = done.length ? `Cycle time ≈ ${fmtTime(total)} · ${done.length}/${state.ops.length} ops` : '';
+  $('#cycleTime').innerHTML = done.length ? `<b class="ct">Total cycle time ${fmtTime(total)}</b> · ${done.length}/${state.ops.length} ops · ${totalTime().toolChanges} tool change(s)` : '';
   // envelope check
   const el = $('#envCheck');
   if (!done.length) { el.textContent = ''; return; }
@@ -612,13 +704,31 @@ function updateTotals() {
 // ------------------------------------------------------------------ simulation
 let sim = null;
 function startSim(only) {
-  const list = (only || state.ops).filter(o => o.status === 'ok' && o.moves?.length && o.visible !== false);
+  const usable = o => o.status === 'ok' && o.moves?.length && o.visible !== false;
+  const list = (only || state.ops).filter(usable);
   if (!list.length) return toast('Generate toolpaths first', 'warn');
   stopSim();
   const sb = stockBox();
   const entries = list.map(o => ({ op: o, tool: toolById(o.toolId), moves: o.moves, feeds: o.feeds }));
   const tl = new Timeline(entries, state.machine.limits.rapid);
   const ss = new StockSim(sb);
+  // simulating a later operation: start from the stock left by all operations before it
+  if (only) {
+    const first = state.ops.indexOf(list[0]);
+    const before = state.ops.slice(0, first).filter(usable);
+    for (const o of before) {
+      ss.setTool(toolById(o.toolId));
+      const m = o.moves; let prev = null;
+      for (let i = 0; i < m.length; i += 4) {
+        if (m[i] === 4) continue;
+        const p = [m[i + 1], m[i + 2], m[i + 3]];
+        if (prev && m[i] !== 0) ss.segment(prev, p);
+        prev = p;
+      }
+    }
+    ss.snapshot();
+    if (before.length) toast(`Starting from the stock left by ${before.length} earlier operation(s)`);
+  }
   // part heights for gouge highlighting
   const Hp = buildHeightmap(state.part.geometry.attributes.position.array, { xmin: sb.xmin - 1, ymin: sb.ymin - 1, xmax: sb.xmax + 1, ymax: sb.ymax + 1 }, Math.max(0.1, ss.rx));
   const partZ = new Float32Array(ss.nx * ss.ny);
@@ -635,6 +745,7 @@ function startSim(only) {
   viewer.setSimMesh(ss.group);
   $('#simPlay').innerHTML = icon('pause');
   status(`Simulating ${list.length} operation(s) · ${fmtTime(tl.total)}`);
+  $('#simTitle').textContent = only ? `Simulating: ${list.map(o => o.name).join(', ')}` : `Simulating all ${list.length} operations`;
   let last = performance.now();
   const tick = now => {
     if (!sim) return;
@@ -770,30 +881,35 @@ function horizontalSurfaces(obj) {
 function openMachineDialog() {
   const m = state.machine, l = m.limits;
   const fieldsHtml = (rows) => rows.map(([k, label, unit, val]) => `<label>${label}</label><div class="unit"><input data-k="${k}" value="${val ?? ''}" />${unit ? `<span>${unit}</span>` : ''}</div>`).join('');
+  const ai = m.ai;
   const dlg = modal({
     title: 'Machine setup', iconName: 'machine',
     body: `<div class="cols"><div>
-      <div class="drop-zone" id="mDrop">${icon('upload', 26)}<div style="margin-top:6px"><b>${m.modelName ? esc(m.modelName) : 'Drop your CNC machine model here'}</b></div><small>STL · STEP · OBJ · GLB · 3MF · IGES — or click to browse</small></div>
-      <div class="fields" style="margin-top:12px">
+      <div class="ai-card"><b>${icon('ai', 15)} Tell Vanguard AI what your machine is</b>
+        <textarea id="mDesc" rows="3" style="width:100%;margin:8px 0" placeholder="e.g. my machine is a PrintNC with 330x330mm and 150mm Z and I use grblHAL">${esc(m.description || '')}</textarea>
+        <button class="primary" id="mDescribe">${icon('spark', 15)}Set up my machine</button>
+        <p style="margin-top:8px">${aiName()} fills in the travel, controller and safe cutting limits. You can change anything on the right.</p></div>
+      ${ai ? `<div class="ai-card"><p><b>${esc(ai.name || m.name)}</b> · ${esc(ai.machineType || '')} · confidence ${Math.round((ai.confidence || 0) * 100)}%</p>${ai.travel ? `<p>Travel ${ai.travel.x} × ${ai.travel.y} × ${ai.travel.z} mm</p>` : ''}${ai.toolChange ? `<p><b>Tool changes:</b> ${esc(ai.toolChange)}</p>` : ''}<p>${esc(ai.notes || '')}</p>
+        ${ai.scaleLooksWrong ? `<p class="warn-txt">The AI thinks the model scale is wrong — try units: ${esc(ai.suggestedUnits)}</p>` : ''}${ai.upAxisLooksWrong ? '<p class="warn-txt">The AI thinks the up-axis is wrong — try switching Y/Z.</p>' : ''}</div>` : ''}
+      <h5>OPTIONAL: 3D MODEL OF YOUR MACHINE</h5>
+      <div class="drop-zone" id="mDrop">${icon('upload', 22)}<div style="margin-top:4px"><b>${m.modelName ? esc(m.modelName) : 'Drop a machine model here (optional)'}</b></div><small>STL · STEP · OBJ · GLB · 3MF · IGES</small></div>
+      <div class="fields" style="margin-top:10px">
         <label>Model units</label><select id="mUnits">${Object.keys(UNIT_SCALE).map(u => `<option ${u === m.units ? 'selected' : ''}>${u}</option>`).join('')}</select>
         <label>Model up axis</label><select id="mUp"><option ${m.upAxis === 'Z' ? 'selected' : ''}>Z</option><option ${m.upAxis === 'Y' ? 'selected' : ''}>Y</option></select>
-        <label class="wide">Notes for the AI (brand/model, anything known)</label>
-        <textarea id="mNotes" class="wide" rows="2" placeholder="e.g. Shapeoko 4 XXL with 80mm 2.2kW spindle, GRBL">${esc(m.notes || '')}</textarea>
       </div>
-      <div class="ai-card"><b>${icon('ai', 15)} Let AI read your machine</b><p>Renders your model from 4 views and asks ${providerName()} to identify the machine, its work envelope, table height and safe limits. Uses your subscription — no API costs.</p>
-        <button class="primary" id="mAnalyze" ${machineRaw ? '' : 'disabled'}>${icon('spark', 15)}Analyze with AI</button><div id="mAiOut"></div></div>
+      <div style="display:flex;gap:8px;margin-top:8px"><button id="mAnalyze" ${machineRaw ? '' : 'disabled'}>${icon('spark', 15)}Read the 3D model with AI</button>${machineRaw ? `<button id="mRemove">${icon('trash', 15)}Remove model</button>` : ''}</div>
     </div><div>
       <div class="fields"><label>Machine name</label><input data-k="name" value="${esc(m.name)}" /></div>
-      <h5>WORK ENVELOPE (MODEL FRAME, MM)</h5>
+      <h5>WORK ENVELOPE (MM)</h5>
       <div class="fields">${fieldsHtml([['env.min.0', 'Min X', 'mm', m.envelope.min[0]], ['env.max.0', 'Max X', 'mm', m.envelope.max[0]], ['env.min.1', 'Min Y', 'mm', m.envelope.min[1]], ['env.max.1', 'Max Y', 'mm', m.envelope.max[1]], ['env.min.2', 'Min Z (lowest tool tip)', 'mm', m.envelope.min[2]], ['env.max.2', 'Max Z', 'mm', m.envelope.max[2]], ['tableZ', 'Table / spoilboard Z', 'mm', m.tableZ], ['place.0', 'Stock position X from min', 'mm', m.placement[0]], ['place.1', 'Stock position Y from min', 'mm', m.placement[1]]])}</div>
       <h5>CUTTING LIMITS — TOOLPATHS NEVER EXCEED THESE</h5>
       <div class="fields">${fieldsHtml([['maxFeedXY', 'Max feed XY', 'mm/min', l.maxFeedXY], ['maxFeedZ', 'Max feed Z', 'mm/min', l.maxFeedZ], ['rapid', 'Rapid rate', 'mm/min', l.rapid], ['minRPM', 'Min spindle', 'rpm', l.minRPM], ['maxRPM', 'Max spindle', 'rpm', l.maxRPM], ['maxDOC', 'Max depth of cut', 'mm', l.maxDOC], ['maxDOCxD', 'Max depth of cut', '×D', l.maxDOCxD], ['maxWOC', 'Max width of cut', 'mm', l.maxWOC], ['maxSlotDepth', 'Max full-width slot depth', 'mm', l.maxSlotDepth], ['maxSlotDepthxD', 'Max slot depth', '×D', l.maxSlotDepthxD], ['maxToolDiameter', 'Max tool diameter', 'mm', l.maxToolDiameter]])}
-        <label>Controller / post</label><select data-k="controller">${Object.entries(POSTS).map(([k, p]) => `<option value="${k}" ${k === l.controller ? 'selected' : ''}>${p.name}</option>`).join('')}</select></div>
+        <label>Controller</label><select data-k="controller">${Object.entries(POSTS).map(([k, p]) => `<option value="${k}" ${k === l.controller ? 'selected' : ''}>${p.name}</option>`).join('')}</select></div>
     </div></div>`,
     foot: `<button id="mFit">${icon('fit', 15)}View machine</button><span style="flex:1"></span><button id="mCancel">Cancel</button><button class="primary" id="mSave">Save machine</button>`,
   });
   const drop = dlg.querySelector('#mDrop');
-  const pickFile = async f => { await loadMachineFile(f); closeModal(); openMachineDialog(); viewer.fitMachine(); };
+  const pickFile = async f => { readForm(); await loadMachineFile(f, { keepSettings: !!m.ai }); closeModal(); openMachineDialog(); viewer.fitMachine(); };
   drop.onclick = () => { const fi = $('#fileInput'); fi.accept = ACCEPT; fi.value = ''; fi.onchange = () => fi.files[0] && pickFile(fi.files[0]); fi.click(); };
   drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
   drop.ondragleave = () => drop.classList.remove('over');
@@ -802,8 +918,10 @@ function openMachineDialog() {
   dlg.querySelector('#mUp').onchange = e => { m.upAxis = e.target.value; buildMachineObject(); refreshScene(); viewer.fitMachine(); };
   dlg.querySelector('#mFit').onclick = () => { state.view.machine = true; refreshScene(); viewer.fitMachine(); };
   dlg.querySelector('#mCancel').onclick = closeModal;
+  const rm = dlg.querySelector('#mRemove');
+  if (rm) rm.onclick = async () => { readForm(); machineRaw = null; m.modelName = null; buildMachineObject(); await store.del('machineFile'); refreshScene(); closeModal(); openMachineDialog(); };
   const readForm = () => {
-    m.notes = dlg.querySelector('#mNotes').value;
+    m.description = dlg.querySelector('#mDesc').value;
     dlg.querySelectorAll('[data-k]').forEach(el => {
       const k = el.dataset.k, v = el.value;
       if (k === 'name') m.name = v;
@@ -814,40 +932,62 @@ function openMachineDialog() {
       else l[k] = num(v) ?? l[k];
     });
   };
+  const applyLimits = j => {
+    if (j.suggestedLimits) for (const [k, v] of Object.entries(j.suggestedLimits)) if (k in l && v != null) l[k] = k === 'controller' ? (POSTS[v] ? v : (String(v).toLowerCase().includes('hal') ? 'grblHAL' : l[k])) : Number(v);
+    state.post.post = l.controller;
+  };
+  const afterAI = () => { persist(); refreshScene(); renderTree(); renderProps(); for (const op of state.ops) if (op.moves) op.status = 'pending'; openMachineDialog(); };
   dlg.querySelector('#mSave').onclick = () => {
     readForm(); closeModal(); refreshScene(); renderTree(); renderProps(); persist();
     for (const op of state.ops) if (op.moves) op.status = 'pending';
-    toast('Machine saved — regenerate toolpaths to apply new limits', 'ok');
+    toast('Machine saved — regenerate toolpaths to apply the new limits', 'ok');
+  };
+  dlg.querySelector('#mDescribe').onclick = async () => {
+    readForm();
+    if (!m.description.trim()) return toast('Type what your machine is first', 'warn');
+    closeModal();
+    const panel = new TaskPanel('Vanguard AI is setting up your machine');
+    try {
+      const r = await runAI(panel, { kind: 'describe', label: `${aiName()} is looking up your machine`, prompt: machineDescribePrompt({ description: m.description }) });
+      const j = r.json;
+      if (!j) throw new Error('The AI did not return machine settings. Try again.');
+      if (j.machineName) m.name = j.machineName;
+      if (j.travel) {
+        const o = machineRaw ? m.envelope.min : [0, 0, 0];
+        m.envelope = { min: [...o], max: [o[0] + +j.travel.x, o[1] + +j.travel.y, o[2] + +j.travel.z] };
+        if (!machineRaw) { m.tableZ = 0; m.placement = [10, 10]; }
+      }
+      applyLimits(j);
+      m.ai = { provider: aiName(), name: j.machineName, machineType: j.machineType, confidence: j.confidence, travel: j.travel, toolChange: j.toolChange, notes: j.notes };
+      panel.finish(`Machine set up: ${m.name}`, []);
+      setTimeout(() => panel.close(), 1500);
+      afterAI();
+    } catch (e) { panel.close(); if (!e.cancelled) toast('Machine setup failed: ' + e.message, 'err'); openMachineDialog(); }
   };
   dlg.querySelector('#mAnalyze').onclick = async () => {
     readForm();
-    const out = dlg.querySelector('#mAiOut');
-    out.innerHTML = `<p style="color:var(--muted)">Rendering views and asking ${providerName()}… this can take 30–90 s.</p>`;
-    const prevView = { ...state.view };
-    state.view = { machine: true, part: false, stock: false, paths: false }; refreshScene();
-    viewer.setEnvelope(null, null, false);
-    const shots = viewer.screenshots(['iso', 'front', 'right', 'top'], viewer.machineGroup);
-    state.view = prevView; refreshScene();
-    busy(`AI is analysing your machine (${state.provider === 'codex' ? 'ChatGPT' : 'Claude'})`);
+    closeModal();
+    const panel = new TaskPanel('Vanguard AI is reading your machine model');
     try {
-      const r = await askAI({ provider: state.provider, prompt: machinePrompt({ stats: machineStats, units: m.units, upAxis: m.upAxis, notes: m.notes }), images: shots });
+      panel.phase('Rendering 4 views of the machine', { from: 0, to: 0.05, expectedMs: 800 });
+      const prevView = { ...state.view };
+      state.view = { machine: true, part: false, stock: false, paths: false }; refreshScene();
+      viewer.setEnvelope(null, null, false);
+      const shots = viewer.screenshots(['iso', 'front', 'right', 'top'], viewer.machineGroup);
+      state.view = prevView; refreshScene();
+      panel.status(`Measured ${machineStats.surfaces?.length || 0} flat surfaces (bed, rails…)`);
+      const r = await runAI(panel, { kind: 'machine', images: shots, label: `${aiName()} is reading your machine`, prompt: machinePrompt({ stats: machineStats, units: m.units, upAxis: m.upAxis, notes: m.description }) });
       const j = r.json;
-      if (!j) throw new Error('AI did not return JSON:\n' + r.text.slice(0, 500));
+      if (!j) throw new Error('The AI did not return machine settings. Try again.');
       if (j.workEnvelope?.min && j.workEnvelope?.max) m.envelope = { min: j.workEnvelope.min.map(Number), max: j.workEnvelope.max.map(Number) };
       if (j.tableTopZ != null) m.tableZ = Number(j.tableTopZ);
       if (j.machineName) m.name = j.machineName;
-      if (j.suggestedLimits) for (const [k, v] of Object.entries(j.suggestedLimits)) if (k in l && v != null) l[k] = k === 'controller' ? (POSTS[v] ? v : l[k]) : Number(v);
-      state.post.post = l.controller;
-      m.ai = { provider: r.provider === 'codex' ? 'ChatGPT' : 'Claude', notes: j.notes, confidence: j.confidence, raw: j };
-      persist(); refreshScene();
-      closeModal(); openMachineDialog();
-      const o2 = $('#mAiOut');
-      o2.innerHTML = `<p><b>${esc(j.machineName || 'Machine')}</b> · ${esc(j.machineType || '')} · confidence ${Math.round((j.confidence || 0) * 100)}%</p><p>Travel ≈ ${j.travel ? `${j.travel.x} × ${j.travel.y} × ${j.travel.z} mm` : '?'}</p><p>${esc(j.notes || '')}</p>
-        ${j.scaleLooksWrong ? `<p class="warn-txt">AI thinks the model scale is wrong — suggested units: ${esc(j.suggestedUnits)}</p>` : ''}${j.upAxisLooksWrong ? '<p class="warn-txt">AI thinks the up-axis is wrong — try switching Y/Z.</p>' : ''}
-        <p style="color:var(--muted)">Review the values on the right, then Save. Answered in ${(r.ms / 1000).toFixed(0)} s.</p>`;
+      applyLimits(j);
+      m.ai = { provider: aiName(), name: j.machineName, machineType: j.machineType, confidence: j.confidence, travel: j.travel, notes: j.notes, scaleLooksWrong: j.scaleLooksWrong, suggestedUnits: j.suggestedUnits, upAxisLooksWrong: j.upAxisLooksWrong };
+      panel.close();
+      afterAI();
       viewer.fitMachine();
-    } catch (e) { out.innerHTML = `<div class="err-line">${esc(e.message)}</div>`; }
-    busy(null);
+    } catch (e) { panel.close(); if (!e.cancelled) toast('Machine analysis failed: ' + e.message, 'err'); openMachineDialog(); }
   };
 }
 
@@ -880,64 +1020,210 @@ function openToolDialog() {
   draw();
 }
 
+// ------------------------------------------------------------------ AI task panel (progress bar, live status, cancel)
+const DEFAULT_MS = { plan: 120000, machine: 50000, describe: 35000, chat: 35000, fix: 45000 };
+const EXPECTED_CHARS = { plan: 7000, machine: 1600, describe: 1600, chat: 900, fix: 700 };
+function expectedMs(kind) {
+  const d = JSON.parse(localStorage.getItem('vanguard.durations') || '{}');
+  return d[`${kind}:${state.provider}`] || DEFAULT_MS[kind] || 60000;
+}
+function recordMs(kind, ms) {
+  const d = JSON.parse(localStorage.getItem('vanguard.durations') || '{}');
+  const k = `${kind}:${state.provider}`;
+  d[k] = d[k] ? Math.round(d[k] * 0.6 + ms * 0.4) : ms;
+  localStorage.setItem('vanguard.durations', JSON.stringify(d));
+}
+const aiName = () => state.provider === 'codex' ? 'ChatGPT' : 'Claude';
+const fmtLeft = ms => { const s = Math.ceil(ms / 1000); return s >= 60 ? `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, '0')} s` : `${s} s`; };
+
+class TaskPanel {
+  constructor(title, { cancel = true } = {}) {
+    TaskPanel.current?.close();
+    TaskPanel.current = this;
+    this.ac = new AbortController(); this.cancelled = false; this.pos = 0; this.t0 = performance.now();
+    const el = document.createElement('div'); el.className = 'aitask';
+    el.innerHTML = `<div class="aitask-card">
+      <div class="aitask-head">${icon('ai', 20)}<div><b>${esc(title)}</b><small>Using your ${aiName()} subscription · no API costs</small></div></div>
+      <div class="aitask-phase">Starting…</div>
+      <div class="bar"><div class="bar-fill"></div></div>
+      <div class="aitask-time"><span class="tk-pct">0%</span><span class="tk-left">estimating time…</span></div>
+      <div class="aitask-log"></div>
+      <div class="aitask-foot">${cancel ? `<button class="tk-cancel">${icon('close', 15)}Cancel</button>` : ''}</div></div>`;
+    document.body.appendChild(el); this.el = el;
+    el.querySelector('.tk-cancel')?.addEventListener('click', () => this.cancel());
+    this.timer = setInterval(() => this.tick(), 250);
+    this.phase('Starting', { from: 0, to: 0.02, expectedMs: 1000 });
+  }
+  phase(label, { from = this.pos, to = 1, expectedMs = 10000, chars = 0 } = {}) {
+    this.ph = { label, from, to, expectedMs, t0: performance.now(), chars, got: 0, tFirst: 0, frac: 0, left: null };
+    this.el.querySelector('.aitask-phase').textContent = label;
+    this.tick();
+  }
+  setFraction(f, leftMs) { this.ph.frac = Math.max(this.ph.frac, Math.min(1, f)); if (leftMs != null) this.ph.left = leftMs; this.tick(); }
+  chars(n) { if (!this.ph.got) this.ph.tFirst = performance.now(); this.ph.got = n; }
+  tick() {
+    const p = this.ph; if (!p || this.done) return;
+    const now = performance.now(), el = now - p.t0;
+    let f = Math.max(p.frac, Math.min(0.92, (el / p.expectedMs) * 0.92));
+    let left = p.left != null ? p.left : p.expectedMs - el;
+    if (p.chars && p.got > 50) {
+      const fc = Math.min(0.97, p.got / p.chars);
+      f = Math.max(f, 0.35 + 0.62 * fc);
+      const rate = p.got / Math.max(1, now - p.tFirst);
+      left = Math.max(0, (p.chars - p.got) / Math.max(rate, 1e-3));
+    }
+    this.pos = Math.max(this.pos, p.from + (p.to - p.from) * f);
+    this.el.querySelector('.bar-fill').style.width = `${(this.pos * 100).toFixed(1)}%`;
+    this.el.querySelector('.tk-pct').textContent = `${Math.round(this.pos * 100)}%`;
+    this.el.querySelector('.tk-left').textContent = left > 1500 ? `About ${fmtLeft(left)} left` : 'Almost done…';
+  }
+  status(text, kind = '') {
+    if (!text) return;
+    const log = this.el.querySelector('.aitask-log');
+    const d = document.createElement('div'); d.className = `tk-line ${kind}`;
+    const t = Math.round((performance.now() - this.t0) / 1000);
+    d.innerHTML = `<span class="tk-t">${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}</span><span>${esc(text)}</span>`;
+    log.prepend(d);
+    while (log.children.length > 40) log.lastChild.remove();
+  }
+  cancel() {
+    if (this.cancelled || this.done) return;
+    this.cancelled = true;
+    this.ac.abort();
+    cancelWork();
+    this.status('Cancelled', 'bad');
+    setTimeout(() => this.close(), 500);
+  }
+  finish(msg, actions = []) {
+    this.done = true;
+    this.pos = 1;
+    this.el.querySelector('.bar-fill').style.width = '100%';
+    this.el.querySelector('.bar').classList.add('complete');
+    this.el.querySelector('.tk-pct').textContent = '100%';
+    this.el.querySelector('.tk-left').textContent = `Done in ${fmtLeft(performance.now() - this.t0)}`;
+    this.el.querySelector('.aitask-phase').textContent = msg;
+    const foot = this.el.querySelector('.aitask-foot');
+    foot.innerHTML = '';
+    for (const [label, fn, primary] of [...actions, ['Close', () => {}]]) {
+      const b = document.createElement('button'); if (primary) b.className = 'primary';
+      b.textContent = label; b.onclick = () => { this.close(); fn(); }; foot.appendChild(b);
+    }
+  }
+  close() { clearInterval(this.timer); this.el.remove(); if (TaskPanel.current === this) TaskPanel.current = null; }
+}
+
+async function runAI(panel, { kind, prompt, images = [], label }) {
+  panel.phase(label || `${aiName()} is thinking`, { from: panel.pos, to: kind === 'plan' ? 0.78 : 0.96, expectedMs: expectedMs(kind), chars: EXPECTED_CHARS[kind] });
+  const t0 = Date.now();
+  try {
+    const r = await streamAI({
+      provider: state.provider, prompt, images, signal: panel.ac.signal,
+      onEvent: ev => { if (ev.type === 'status') panel.status(ev.text, 'ai'); else if (ev.type === 'progress') panel.chars(ev.chars); },
+    });
+    recordMs(kind, Date.now() - t0);
+    return r;
+  } catch (e) {
+    if (e.name === 'AbortError' || panel.cancelled) throw Object.assign(new Error('Cancelled'), { cancelled: true });
+    throw e;
+  }
+}
+
+// How tool changes work on the selected controller (shown in plan results and post dialog).
+function toolChangeInfo(post = state.post.post) {
+  const P = POSTS[post] || POSTS.grbl;
+  if (post === 'grblHAL') return 'grblHAL: the program sends "T# M6". Your controller handles it based on its tool-change setting ($341): it stops the spindle, moves to a safe spot and waits for you to swap the tool, and (with a tool setter / touch plate) re-measures the tool length automatically before continuing.';
+  if (P.toolChange === 'pause') return `${P.name.split(' (')[0]}: this controller has no automatic tool changer, so the program stops the spindle and pauses (M0) at each tool change with a message saying which tool to load. Swap the tool, re-zero Z (touch plate/probe), then press Resume / Cycle Start.`;
+  return `${P.name}: the program sends "T# M6" at each tool change. With an automatic tool changer it swaps the tool itself; otherwise the controller pauses for a manual swap. Tool length offsets come from the controller's tool table.`;
+}
+
 // ------------------------------------------------------------------ AI plan
 function openPlanDialog() {
   if (!state.part) { toast('Import a part first', 'warn'); return importPart(); }
   const dlg = modal({
-    title: 'AI toolpath planning', iconName: 'ai', narrow: true,
+    title: 'AI toolpaths', iconName: 'ai', narrow: true,
     body: `<div class="fields">
         <label>Material</label><select id="aMat">${Object.keys(MATERIALS).map(m => `<option ${m === state.material ? 'selected' : ''}>${m}</option>`).join('')}</select>
         <label>Goal</label><select id="aQ"><option>Standard (rough + finish)</option><option>Fine finish (extra finishing passes)</option><option>Fast / roughing only</option><option>Production (cycle time first)</option></select>
         <label>Existing operations</label><select id="aRep"><option value="replace">Replace them</option><option value="append">Keep and append</option></select>
-        <label class="wide">Anything the AI should know</label><textarea id="aNotes" class="wide" rows="3" placeholder="e.g. part is held in a vise, no tabs needed; I only have the tools in my library; cosmetic top surface"></textarea>
+        <label class="wide">Anything the AI should know</label><textarea id="aNotes" class="wide" rows="3" placeholder="e.g. held in a vise, no tabs needed, cosmetic top surface"></textarea>
       </div>
-      <div class="ai-card"><p>${icon('ai', 15)} ${providerName()} receives 4 rendered views of the part + stock, the automatic feature analysis (holes, pockets, flat levels, steep areas), your tool library and your machine limits. It picks operations, tools and parameters; the toolpath engine then computes exact paths and enforces your machine's max cuts.</p></div>
-      <div id="aOut"></div>`,
-    foot: `<button id="aCancel">Cancel</button><button class="primary" id="aRun">${icon('spark', 15)}Plan with AI</button>`,
+      <div class="ai-card"><p>${icon('ai', 15)} ${aiName()} looks at your part, its holes/pockets/flat areas, your tools and your machine's limits, then picks the operations. Vanguard computes the exact toolpaths, keeps every cut inside your machine's limits, and lets the AI fix anything that fails.</p></div>`,
+    foot: `<button id="aCancel">Cancel</button><button class="primary" id="aRun">${icon('spark', 15)}Generate AI toolpaths</button>`,
   });
   dlg.querySelector('#aCancel').onclick = closeModal;
-  dlg.querySelector('#aRun').onclick = async () => {
+  dlg.querySelector('#aRun').onclick = () => {
     state.material = dlg.querySelector('#aMat').value;
-    const quality = dlg.querySelector('#aQ').value, notes = dlg.querySelector('#aNotes').value, mode = dlg.querySelector('#aRep').value;
-    const out = dlg.querySelector('#aOut');
-    const runBtn = dlg.querySelector('#aRun'); runBtn.disabled = true;
-    out.innerHTML = '<p style="color:var(--muted)">Analysing features…</p>';
-    try {
-      const summary = state.summary || await analyzePart();
-      const prev = { ...state.view };
-      state.view = { machine: false, part: true, stock: true, paths: false }; refreshScene();
-      const shots = viewer.screenshots(['iso', 'top', 'front', 'right'], viewer.partMesh);
-      state.view = prev; refreshScene();
-      out.innerHTML = `<p style="color:var(--muted)">Asking ${providerName()}… (usually 30–120 s)</p>`;
-      busy(`AI is planning toolpaths (${state.provider === 'codex' ? 'ChatGPT' : 'Claude'})`);
-      const r = await askAI({ provider: state.provider, images: shots, prompt: planPrompt({ summary, material: state.material, machine: state.machine.limits, tools: state.tools, quality, notes, stock: stockBox() }) });
-      busy(null);
-      const plan = r.json;
-      console.log('AI plan', r);
-      if (!plan?.operations) throw new Error('AI did not return a usable plan:\n' + r.text.slice(0, 600));
-      showPlan(plan, mode, r);
-    } catch (e) {
-      busy(null);
-      if (document.body.contains(out)) { runBtn.disabled = false; out.innerHTML = `<div class="err-line">${esc(e.message)}</div>`; }
-      else toast('AI plan failed: ' + e.message, 'err');
-    }
+    const opts = { quality: dlg.querySelector('#aQ').value, notes: dlg.querySelector('#aNotes').value, mode: dlg.querySelector('#aRep').value };
+    closeModal();
+    runPlan(opts);
   };
 }
 
-function showPlan(plan, mode, r) {
+async function runPlan({ quality, notes, mode }) {
+  const panel = new TaskPanel('Vanguard AI is generating your toolpaths');
+  try {
+    panel.phase('Analysing the part', { from: 0, to: 0.04, expectedMs: 2500 });
+    const summary = state.summary || await analyzePart();
+    panel.status(`Part analysed: ${summary?.holes?.length || 0} holes, ${summary?.enclosedPockets?.length || 0} pockets, ${summary?.flatLevels?.length || 0} flat levels`);
+    panel.phase('Rendering views for the AI', { from: panel.pos, to: 0.06, expectedMs: 800 });
+    const prev = { ...state.view };
+    state.view = { machine: false, part: true, stock: true, paths: false }; refreshScene();
+    const shots = viewer.screenshots(['iso', 'top', 'front', 'right'], viewer.partMesh);
+    state.view = prev; refreshScene();
+    panel.status('Sent 4 views + feature analysis + your tools and machine limits');
+    const r = await runAI(panel, {
+      kind: 'plan', images: shots, label: `${aiName()} is planning the toolpaths`,
+      prompt: planPrompt({ summary, material: state.material, machine: state.machine.limits, tools: state.tools, quality, notes, stock: stockBox() }),
+    });
+    const plan = r.json;
+    console.log('AI plan', r);
+    if (!plan?.operations) throw new Error('The AI did not return a usable plan. Try again or switch AI.');
+    panel.status(`Plan received: ${plan.operations.length} operations`, 'ok');
+    if (panel.cancelled) return;
+    applyPlanOps(plan, mode);
+    const total = await generateAll(panel);
+    if (panel.cancelled) { toast('Stopped — some toolpaths were not generated', 'warn'); return; }
+    panel.close();
+    showPlanResult(plan, total, r);
+  } catch (e) {
+    if (e.cancelled || panel.cancelled) { toast('Stopped', 'warn'); return; }
+    panel.close();
+    modal({ title: 'AI toolpaths failed', iconName: 'warn', narrow: true, body: `<div class="err-line">${esc(e.message)}</div>`, foot: '<button onclick="document.getElementById(\'mClose\').click()">Close</button>' });
+  }
+}
+
+function applyPlanOps(plan, mode) {
   state.lastPlan = plan;
+  const idMap = addToolsFrom(plan.newTools);
+  if (mode === 'replace') { for (const op of state.ops) viewer.removeToolpath(op.id); state.ops = []; }
+  for (const o of plan.operations) {
+    if (!OPS[o.type]) continue;
+    const toolId = idMap[o.toolId] || (toolById(o.toolId) ? o.toolId : null) || state.tools.find(t => t.number === Number(String(o.toolId).replace(/\D/g, '')))?.id;
+    addOp(o.type, { name: o.name, toolId, params: cleanParams(o.type, o.params), feeds: o.feeds, reason: o.reason, noSelect: true, noGenerate: true });
+  }
+  renderTree(); persist();
+  if (state.ops[0]) select(state.ops[0].id);
+}
+
+function showPlanResult(plan, total, r) {
+  const ok = state.ops.filter(o => o.status === 'ok' && o.stats);
+  const bad = state.ops.filter(failed);
   const dlg = modal({
-    title: `AI plan · ${r.provider === 'codex' ? 'ChatGPT' : 'Claude'} · ${(r.ms / 1000).toFixed(0)} s`, iconName: 'ai', narrow: true,
-    body: '<div id="aOut"></div>',
-    foot: `<button id="aCancel">Discard</button><button class="primary" id="aApply">${icon('check', 15)}Apply plan &amp; generate</button>`,
+    title: 'Toolpaths ready', iconName: 'check', narrow: true,
+    body: `<div class="kpis">
+        <div><span>Total cycle time</span><b>${fmtTime(total.seconds)}</b></div>
+        <div><span>Operations</span><b>${ok.length}${bad.length ? ` <small class="bad-txt">(${bad.length} failed)</small>` : ''}</b></div>
+        <div><span>Tool changes</span><b>${total.toolChanges}</b></div>
+      </div>
+      <div class="ai-card"><p><b>Plan (${r.provider === 'codex' ? 'ChatGPT' : 'Claude'}):</b> ${esc(plan.summary || '')}</p>${plan.setupNotes ? `<p><b>Setup:</b> ${esc(plan.setupNotes)}</p>` : ''}</div>
+      <h5>OPERATIONS</h5>${state.ops.map((o, i) => `<div class="plan-op">${icon(OPS[o.type]?.icon || 'cube', 18)}<div style="flex:1"><b>${i + 1}. ${esc(o.name)}</b><small>${esc(toolLabel(toolById(o.toolId)))}</small></div><span class="${failed(o) ? 'bad-txt' : ''}">${o.stats && !failed(o) ? fmtTime(o.stats.seconds) : 'failed'}</span></div>`).join('')}
+      <h5>TOOL CHANGES</h5><p class="muted-p">${esc(toolChangeInfo())}</p>
+      ${(plan.warnings || []).map(w => `<div class="warn-line">${icon('warn', 14)}${esc(w)}</div>`).join('')}`,
+    foot: `<button id="rClose">Close</button><button class="primary" id="rSim">${icon('simulate', 15)}Simulate all</button>`,
   });
-  const out = dlg.querySelector('#aOut');
-  dlg.querySelector('#aCancel').onclick = closeModal;
-  dlg.querySelector('#aApply').onclick = async () => { closeModal(); await applyPlan(plan, mode); };
-  out.innerHTML = `<div class="ai-card"><p><b>Plan:</b> ${esc(plan.summary || '')}</p>${plan.setupNotes ? `<p><b>Setup:</b> ${esc(plan.setupNotes)}</p>` : ''}</div>
-        ${(plan.newTools || []).length ? `<h5>NEW TOOLS SUGGESTED</h5>${plan.newTools.map(t => `<div class="plan-op">${icon('tools', 16)}<div>${esc(t.name || '')}<small>${esc(t.type)} Ø${t.diameter}</small></div></div>`).join('')}` : ''}
-        <h5>OPERATIONS</h5>${plan.operations.map((o, i) => `<div class="plan-op">${icon(OPS[o.type]?.icon || 'cube', 18)}<div><b>${i + 1}. ${esc(o.name || OPS[o.type]?.name || o.type)}</b> <small>${esc(OPS[o.type] ? OPS[o.type].name : 'unknown type — will be skipped')} · tool ${esc(o.toolId)}</small><small>${esc(o.reason || '')}</small></div></div>`).join('')}
-        ${(plan.warnings || []).map(w => `<div class="warn-line">${icon('warn', 14)}${esc(w)}</div>`).join('')}`;
+  dlg.querySelector('#rClose').onclick = closeModal;
+  dlg.querySelector('#rSim').onclick = () => { closeModal(); startSim(); };
+  if (plan.setupNotes) addChat('ai', `Plan applied. Setup notes: ${plan.setupNotes}`);
 }
 
 function addToolsFrom(list) {
@@ -958,26 +1244,13 @@ function cleanParams(type, params) {
   for (const [k, v] of Object.entries(params || {})) if (allowed.has(k)) o[k] = v;
   return o;
 }
-async function applyPlan(plan, mode) {
-  const idMap = addToolsFrom(plan.newTools);
-  if (mode === 'replace') { for (const op of state.ops) viewer.removeToolpath(op.id); state.ops = []; }
-  for (const o of plan.operations) {
-    if (!OPS[o.type]) continue;
-    const toolId = idMap[o.toolId] || (toolById(o.toolId) ? o.toolId : null) || state.tools.find(t => t.number === Number(String(o.toolId).replace(/\D/g, '')))?.id;
-    addOp(o.type, { name: o.name, toolId, params: cleanParams(o.type, o.params), feeds: o.feeds, reason: o.reason, noSelect: true, noGenerate: true });
-  }
-  renderTree(); persist();
-  if (state.ops[0]) select(state.ops[0].id);
-  await generateAll();
-  if (plan.setupNotes) addChat('ai', `Plan applied. Setup notes: ${plan.setupNotes}`);
-}
 
 // ------------------------------------------------------------------ chat
 function toggleChat(force) {
   const p = $('#chatPanel');
   const show = force ?? p.classList.contains('hidden');
   p.classList.toggle('hidden', !show);
-  $('#chatProvider').textContent = state.provider === 'codex' ? 'ChatGPT' : 'Claude';
+  $('#chatProvider').textContent = aiName();
   if (show && !state.chat.length) addChat('sys', 'Ask anything about this setup — or tell me what to change ("use a 3 mm ball for finishing", "make roughing faster", "add tabs to the cut-out").');
   if (show) $('#chatText').focus();
 }
@@ -991,42 +1264,49 @@ function addChat(role, text, extra = '') {
 }
 $('#chatForm').onsubmit = e => { e.preventDefault(); const t = $('#chatText').value.trim(); if (t) { $('#chatText').value = ''; sendChat(t); } };
 $('#chatText').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('#chatForm').requestSubmit(); } };
-async function sendChat(text) {
-  addChat('user', text);
-  const history = state.chat.filter(c => c.role !== 'sys').slice(-8, -1);
-  const context = {
+function chatContext() {
+  return {
     material: state.material, machine: { name: state.machine.name, limits: state.machine.limits }, stock: stockBox(), partSummary: state.summary,
     tools: state.tools.map(t => ({ id: t.id, number: t.number, type: t.type, diameter: t.diameter, flutes: t.flutes, fluteLength: t.fluteLength, cornerRadius: t.cornerRadius, angle: t.angle, name: t.name })),
     operations: state.ops.map(o => ({ id: o.id, type: o.type, name: o.name, toolId: o.toolId, params: o.params, feeds: o.feeds, status: o.status, warnings: o.warnings, estSeconds: o.stats?.seconds })),
     selectedOperation: opById(state.selected)?.id || null,
   };
-  busy(`${state.provider === 'codex' ? 'ChatGPT' : 'Claude'} is thinking`);
-  try {
-    const r = await askAI({ provider: state.provider, prompt: chatPrompt({ message: text, context, history }) });
-    const j = r.json;
-    if (!j) { addChat('ai', r.text); busy(null); return; }
-    const applied = applyActions(j.actions || []);
-    addChat('ai', j.reply || '(no reply)', applied.length ? '✓ ' + applied.join(' · ') : '');
-  } catch (e) { addChat('sys', 'Error: ' + e.message); }
-  busy(null);
 }
-function applyActions(actions) {
+async function sendChat(text) {
+  addChat('user', text);
+  const history = state.chat.filter(c => c.role !== 'sys').slice(-8, -1);
+  const panel = new TaskPanel('Vanguard AI is thinking');
+  try {
+    const r = await runAI(panel, { kind: 'chat', prompt: chatPrompt({ message: text, context: chatContext(), history }) });
+    panel.close();
+    const j = r.json;
+    if (!j) { addChat('ai', r.text); return; }
+    const { done } = applyActions(j.actions || []);
+    addChat('ai', j.reply || '(no reply)', done.length ? '✓ ' + done.join(' · ') : '');
+  } catch (e) {
+    panel.close();
+    addChat('sys', e.cancelled ? 'Stopped.' : 'Error: ' + e.message);
+  }
+}
+function applyActions(actions, { generate = true } = {}) {
   const done = [];
   const touched = new Set();
+  const idMap = {};
+  const tid = id => idMap[id] || id;
   for (const a of actions) {
     try {
-      if (a.action === 'addTool') { addToolsFrom([a.tool]); done.push(`added tool ${a.tool?.name || ''}`); }
+      if (a.action === 'addTool') { Object.assign(idMap, addToolsFrom([a.tool])); done.push(`added tool ${a.tool?.name || ''}`); }
       else if (a.action === 'update') {
         const op = opById(a.id); if (!op) continue;
         if (a.name) op.name = a.name;
-        if (a.toolId && toolById(a.toolId)) op.toolId = a.toolId;
+        if (a.toolId && toolById(tid(a.toolId))) op.toolId = tid(a.toolId);
         if (a.params) op.params = { ...op.params, ...cleanParams(op.type, a.params) };
         if (a.feeds) op.feeds = { ...op.feeds, ...a.feeds };
         touched.add(op); done.push(`updated ${op.name}`);
       } else if (a.action === 'add' && a.op && OPS[a.op.type]) {
-        const op = addOp(a.op.type, { ...a.op, params: cleanParams(a.op.type, a.op.params), after: a.after, noSelect: true, noGenerate: true });
+        const op = addOp(a.op.type, { ...a.op, toolId: tid(a.op.toolId), params: cleanParams(a.op.type, a.op.params), after: a.after, noSelect: true, noGenerate: true });
         if (op) { touched.add(op); done.push(`added ${op.name}`); }
-      } else if (a.action === 'delete') { const op = opById(a.id); if (op) { deleteOp(op.id); done.push(`deleted ${op.name}`); } }
+      } else if (a.action === 'delete') { const op = opById(a.id); if (op) { deleteOp(op.id); touched.delete(op); done.push(`deleted ${op.name}`); } }
       else if (a.action === 'reorder' && Array.isArray(a.ids)) {
         const order = a.ids.map(opById).filter(Boolean);
         state.ops = [...order, ...state.ops.filter(o => !order.includes(o))]; done.push('reordered');
@@ -1037,8 +1317,8 @@ function applyActions(actions) {
     } catch (e) { console.warn('action failed', a, e); }
   }
   renderTree(); renderProps(); persistSoon();
-  for (const op of touched) generateOp(op);
-  return done;
+  if (generate) for (const op of touched) generateOp(op);
+  return { done, touched: [...touched].filter(o => state.ops.includes(o)) };
 }
 
 // ------------------------------------------------------------------ post processor
@@ -1094,7 +1374,7 @@ $('#btnSaveProject').onclick = async () => {
   if (pf) o.partFile = { name: pf.name, units: pf.units, upAxis: pf.upAxis, rotation: pf.rotation, data: await blobToB64(pf.blob) };
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([JSON.stringify(o)], { type: 'application/json' }));
-  a.download = `${($('#projectName').textContent || 'project').replace(/[^\w.-]+/g, '_')}.aicam.json`; a.click();
+  a.download = `${($('#projectName').textContent || 'project').replace(/[^\w.-]+/g, '_')}.vanguard.json`; a.click();
   toast('Project saved (machine model not included)', 'ok');
 };
 $('#btnOpenProject').onclick = () => {

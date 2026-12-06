@@ -186,3 +186,33 @@ pre.code { background: #0e1013; border: 1px solid var(--line); border-radius: 8p
 .toast.err { border-left-color: var(--red); } .toast.ok { border-left-color: var(--green); } .toast.warn { border-left-color: var(--yellow); }
 @keyframes tin { from { transform: translateY(8px); opacity: 0; } }
 ::-webkit-scrollbar { width: 10px; height: 10px; } ::-webkit-scrollbar-thumb { background: #333a43; border-radius: 6px; border: 2px solid var(--panel); } ::-webkit-scrollbar-track { background: transparent; }
+
+/* AI task panel */
+.aitask { position: fixed; inset: 0; z-index: 150; display: grid; place-items: center; background: rgba(5,7,9,.45); backdrop-filter: blur(2px); }
+.aitask-card { width: min(560px, 92vw); background: linear-gradient(180deg, #232830, #1c2026); border: 1px solid var(--line2); border-radius: 16px; padding: 18px 20px; box-shadow: 0 30px 80px rgba(0,0,0,.6); }
+.aitask-head { display: flex; gap: 12px; align-items: center; }
+.aitask-head .ic { color: var(--accent2); animation: pulse 1.6s infinite; }
+.aitask-head b { font-size: 15px; display: block; }
+.aitask-head small { color: var(--muted); }
+.aitask-phase { margin: 14px 0 8px; color: #e8ecf0; font-weight: 500; }
+.bar { height: 10px; background: #12151a; border: 1px solid var(--line2); border-radius: 6px; overflow: hidden; }
+.bar-fill { height: 100%; width: 0; border-radius: 6px; transition: width .25s linear;
+  background: repeating-linear-gradient(-45deg, #ff8a33 0 10px, #f06a0c 10px 20px); background-size: 28px 28px; animation: stripes 1s linear infinite; }
+.bar.complete .bar-fill { animation: none; background: var(--green); }
+@keyframes stripes { to { background-position: 28px 0; } }
+.aitask-time { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-top: 6px; }
+.aitask-log { margin-top: 12px; max-height: 210px; overflow: auto; display: flex; flex-direction: column; gap: 4px; }
+.tk-line { display: flex; gap: 10px; font-size: 12.5px; color: #c4cbd3; animation: tin .2s ease; }
+.tk-line.ai span:last-child { color: #ffd2ad; }
+.tk-line.ok span:last-child { color: var(--green); }
+.tk-line.bad span:last-child { color: #ff9a9a; }
+.tk-t { color: var(--dim); font-family: Consolas, monospace; font-size: 11px; min-width: 34px; padding-top: 1px; }
+.aitask-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 8px; }
+.kpis div { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+.kpis span { display: block; color: var(--muted); font-size: 11px; letter-spacing: .5px; }
+.kpis b { font-size: 22px; font-weight: 600; }
+.ct { color: var(--accent2); font-weight: 600; }
+.ops-head { display: flex; justify-content: space-between; align-items: center; padding-right: 14px !important; }
+.muted-p { color: #b8c0c9; font-size: 12.5px; margin: 0 0 8px; }
+.simtitle { color: var(--accent2); font-size: 12px; white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }

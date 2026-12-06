@@ -54,28 +54,45 @@ function subscriptionEnv() {
   return env;
 }
 
-function run(cmd, args, { input, cwd, timeoutMs = 300000 }) {
+// Kill a CLI and everything it started (Windows needs taskkill for the process tree).
+function killTree(child) {
+  if (!child || child.exitCode !== null) return;
+  if (isWin) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+  else child.kill('SIGTERM');
+}
+
+function run(cmd, args, { input, cwd, timeoutMs = 600000, onLine, signal }) {
   return new Promise((resolve, reject) => {
     const needsShell = isWin && /\.(cmd|bat)$/i.test(cmd);
     const child = spawn(needsShell ? `"${cmd}"` : cmd, args, {
       cwd, env: subscriptionEnv(), shell: needsShell, windowsHide: true,
     });
-    let out = '', err = '';
-    const timer = setTimeout(() => { child.kill(); reject(new Error(`AI CLI timed out after ${timeoutMs / 1000}s`)); }, timeoutMs);
-    child.stdout.on('data', d => { out += d; });
+    let out = '', err = '', buf = '', done = false;
+    const finish = (fn, v) => { if (done) return; done = true; clearTimeout(timer); signal?.removeEventListener?.('abort', onAbort); fn(v); };
+    const onAbort = () => { killTree(child); finish(reject, Object.assign(new Error('Cancelled'), { cancelled: true })); };
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener?.('abort', onAbort);
+    const timer = setTimeout(() => { killTree(child); finish(reject, new Error(`AI CLI timed out after ${timeoutMs / 1000}s`)); }, timeoutMs);
+    child.stdout.on('data', d => {
+      out += d;
+      if (!onLine) return;
+      buf += d;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (line) { try { onLine(line); } catch { /* ignore */ } } }
+    });
     child.stderr.on('data', d => { err += d; });
-    child.on('error', e => { clearTimeout(timer); reject(e); });
+    child.on('error', e => finish(reject, e));
     child.on('close', code => {
-      clearTimeout(timer);
-      if (code !== 0) reject(new Error(`exit ${code}: ${(err || out).slice(-2000)}`));
-      else resolve({ out, err });
+      if (buf.trim() && onLine) { try { onLine(buf.trim()); } catch { /* ignore */ } }
+      if (code !== 0) finish(reject, new Error(`exit ${code}: ${(err || out).slice(-2000)}`));
+      else finish(resolve, { out, err });
     });
     if (input != null) child.stdin.end(input); else child.stdin.end();
   });
 }
 
 function writeImages(images) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aicam-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vanguard-'));
   const files = (images || []).map((img, i) => {
     const m = /^data:image\/(png|jpeg|jpg|webp);base64,(.+)$/s.exec(img.data || '');
     if (!m) return null;
@@ -86,7 +103,29 @@ function writeImages(images) {
   return { dir, files };
 }
 
-async function askClaude(prompt, images, model) {
+// Watches streamed model text and reports "STATUS: ..." lines and planned operation names.
+function textWatcher(emit) {
+  let text = '', scanned = 0;
+  const seen = new Set();
+  return {
+    add(t) {
+      text += t;
+      emit({ type: 'progress', chars: text.length });
+      const lines = text.slice(scanned).split('\n');
+      for (let k = 0; k < lines.length - 1; k++) {
+        const m = /^\s*STATUS:\s*(.+)$/i.exec(lines[k]);
+        if (m) emit({ type: 'status', text: m[1].trim() });
+        scanned += lines[k].length + 1;
+      }
+      for (const m of text.matchAll(/"name"\s*:\s*"([^"]{3,80})"/g)) {
+        if (!seen.has(m[1])) { seen.add(m[1]); emit({ type: 'status', text: `Planned: ${m[1]}` }); }
+      }
+    },
+    get text() { return text; },
+  };
+}
+
+async function askClaude(prompt, images, model, { emit = () => {}, signal } = {}) {
   const cmd = findClaude();
   if (!cmd) throw new Error('Claude Code CLI not found. Install it and run `claude` once to sign in with your Claude subscription.');
   const { dir, files } = writeImages(images);
@@ -96,40 +135,70 @@ async function askClaude(prompt, images, model) {
       full = `Before answering, use the Read tool to view each of these rendered screenshots:\n` +
         files.map(f => `- ${f.file}  (${f.name})`).join('\n') + `\n\n` + prompt;
     }
-    const args = ['-p', '--output-format', 'json', '--no-session-persistence',
+    const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--no-session-persistence',
       '--tools', 'Read', '--allowedTools', 'Read', '--add-dir', dir];
     if (model) args.push('--model', model);
-    const { out } = await run(cmd, args, { input: full, cwd: dir });
-    let parsed;
-    try { parsed = JSON.parse(out); } catch { return { text: out.trim(), provider: 'claude' }; }
-    if (parsed.is_error) throw new Error(parsed.result || 'Claude returned an error');
-    return { text: String(parsed.result ?? ''), provider: 'claude', meta: { duration_ms: parsed.duration_ms, turns: parsed.num_turns } };
+    const w = textWatcher(emit);
+    let result = null, isError = false;
+    emit({ type: 'status', text: 'Connected to Claude' });
+    await run(cmd, args, {
+      input: full, cwd: dir, signal,
+      onLine: line => {
+        const ev = JSON.parse(line);
+        if (ev.type === 'stream_event' && ev.event?.delta?.type === 'text_delta') w.add(ev.event.delta.text);
+        else if (ev.type === 'assistant') {
+          for (const c of ev.message?.content || []) {
+            if (c.type === 'tool_use' && c.name === 'Read') {
+              const f = files.find(x => x.file === c.input?.file_path);
+              emit({ type: 'status', text: `Looking at the ${f ? f.name : 'screenshot'}` });
+            }
+          }
+        } else if (ev.type === 'result') { result = ev.result; isError = !!ev.is_error; }
+      },
+    });
+    if (isError) throw new Error(result || 'Claude returned an error');
+    return { text: String(result ?? w.text), provider: 'claude' };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
-async function askCodex(prompt, images, model) {
+async function askCodex(prompt, images, model, { emit = () => {}, signal } = {}) {
   const cmd = findCodex();
   if (!cmd) throw new Error('Codex CLI not found. Install it and run `codex` once to sign in with your ChatGPT subscription.');
   const { dir, files } = writeImages(images);
   const outFile = path.join(dir, 'last-message.txt');
   try {
-    const args = ['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '--ephemeral', '--color', 'never', '-C', dir, '-o', outFile];
+    const args = ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'read-only', '--ephemeral', '--color', 'never', '-C', dir, '-o', outFile];
     for (const f of files) args.push('-i', f.file);
     if (model) args.push('-m', model);
     args.push('-');
-    const { out } = await run(cmd, args, { input: prompt, cwd: dir });
-    const text = fs.existsSync(outFile) ? fs.readFileSync(outFile, 'utf8') : out;
+    const w = textWatcher(emit);
+    emit({ type: 'status', text: 'Connected to ChatGPT' });
+    await run(cmd, args, {
+      input: prompt, cwd: dir, signal,
+      onLine: line => {
+        const ev = JSON.parse(line);
+        const it = ev.item;
+        if (ev.type === 'turn.started') emit({ type: 'status', text: 'ChatGPT is thinking' });
+        if (it && ev.type === 'item.completed' && it.type === 'reasoning' && it.text) {
+          const first = it.text.replace(/\*\*/g, '').split('\n').find(l => l.trim()) || '';
+          if (first) emit({ type: 'status', text: first.trim().slice(0, 140) });
+        }
+        if (it && ev.type === 'item.completed' && it.type === 'agent_message' && it.text) w.add(it.text + '\n');
+        if (ev.type === 'error' || ev.type === 'turn.failed') emit({ type: 'status', text: 'ChatGPT reported a problem' });
+      },
+    });
+    const text = fs.existsSync(outFile) ? fs.readFileSync(outFile, 'utf8') : w.text;
     return { text: text.trim(), provider: 'codex' };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
-export async function ask({ provider = 'claude', prompt, images = [], model }) {
+export async function ask({ provider = 'claude', prompt, images = [], model }, opts = {}) {
   if (!prompt) throw new Error('prompt is required');
-  return provider === 'codex' ? askCodex(prompt, images, model) : askClaude(prompt, images, model);
+  return provider === 'codex' ? askCodex(prompt, images, model, opts) : askClaude(prompt, images, model, opts);
 }
 
 export async function status() {

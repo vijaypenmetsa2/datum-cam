@@ -25,6 +25,25 @@ app.get('/api/ai/status', async (_req, res) => {
   try { res.json(await status()); } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// Live version: streams NDJSON events {type:'status'|'progress'|'done'|'error'}.
+// Closing the request (the app's Cancel button) kills the AI process.
+app.post('/api/ai/stream', async (req, res) => {
+  const t0 = Date.now();
+  const ac = new AbortController();
+  res.on('close', () => { if (!res.writableFinished) ac.abort(); });
+  res.setHeader('Content-Type', 'application/x-ndjson');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.flushHeaders();
+  const emit = ev => { if (!res.writableEnded) res.write(JSON.stringify(ev) + '\n'); };
+  try {
+    const r = await ask(req.body || {}, { emit, signal: ac.signal });
+    emit({ type: 'done', ...r, json: extractJson(r.text), ms: Date.now() - t0 });
+  } catch (e) {
+    emit({ type: 'error', error: e.message, cancelled: !!e.cancelled, ms: Date.now() - t0 });
+  }
+  res.end();
+});
+
 // Body: { provider: 'claude'|'codex', prompt, images:[{name,data:dataURL}], model?, json?:bool }
 app.post('/api/ai/ask', async (req, res) => {
   const t0 = Date.now();
@@ -51,5 +70,5 @@ export function startServer(port = Number(process.env.PORT) || 5173) {
 
 // `npm start` / `node server/index.js`
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  startServer().then(p => console.log(`AI CAM running at http://localhost:${p}`));
+  startServer().then(p => console.log(`Vanguard AI running at http://localhost:${p}`));
 }

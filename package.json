@@ -1,5 +1,5 @@
 {
-  "name": "ai-cam",
+  "name": "vanguard-ai",
   "version": "1.0.0",
   "description": "AI-assisted CAM for CNC machines using Claude / ChatGPT subscriptions via their CLIs",
   "main": "electron/main.js",
@@ -12,7 +12,7 @@
     "dist": "node scripts/make-icon.mjs && npm run samples && node scripts/prepare-dist.mjs && electron-builder --win portable --x64"
   },
   "keywords": [],
-  "author": "AI CAM",
+  "author": "Vanguard AI",
   "license": "UNLICENSED",
   "type": "module",
   "dependencies": {
@@ -24,11 +24,11 @@
     "electron": "^45.6.1",
     "electron-builder": "^26.18.0"
   },
-  "productName": "AI CAM",
+  "productName": "Vanguard AI",
   "private": true,
   "build": {
-    "appId": "app.aicam.desktop",
-    "productName": "AI CAM",
+    "appId": "app.vanguardai.desktop",
+    "productName": "Vanguard AI",
     "directories": {
       "output": "dist"
     },
@@ -53,7 +53,7 @@
       "icon": "build/icon.png"
     },
     "portable": {
-      "artifactName": "AI-CAM-${version}-portable.exe"
+      "artifactName": "Vanguard-AI-${version}-portable.exe"
     }
   }
 }

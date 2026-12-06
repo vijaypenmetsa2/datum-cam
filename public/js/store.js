@@ -13,3 +13,7 @@ export async function get(key) {
   const db = await open();
   return new Promise((res, rej) => { const q = db.transaction('files').objectStore('files').get(key); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
 }
+export async function del(key) {
+  const db = await open();
+  return new Promise((res, rej) => { const tx = db.transaction('files', 'readwrite'); tx.objectStore('files').delete(key); tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+}

@@ -39,7 +39,9 @@ export class StockSim {
     return m;
   }
 
-  reset() { this.h.fill(this.stock.zmax); this.dirty = true; this.sync(); }
+  // remember the current stock as the starting point for rewinds
+  snapshot() { this.base = this.h.slice(); this.dirty = true; }
+  reset() { if (this.base) this.h.set(this.base); else this.h.fill(this.stock.zmax); this.dirty = true; this.sync(); }
 
   setTool(tool) {
     this.tool = tool;

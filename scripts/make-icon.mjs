@@ -1,4 +1,4 @@
-// Generates build/icon.png (512x512) — orange rounded tile with a white "A" + end-mill mark.
+// Generates build/icon.png (512x512) — orange rounded tile with a white "V" (Vanguard).
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 
@@ -7,7 +7,7 @@ const segDist = (x, y, ax, ay, bx, by) => {
   const dx = bx - ax, dy = by - ay, t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)));
   return Math.hypot(x - ax - dx * t, y - ay - dy * t);
 };
-const strokes = [[150, 380, 230, 130], [230, 130, 310, 380], [180, 290, 280, 290], [370, 130, 370, 380]];
+const strokes = [[150, 140, 256, 380], [256, 380, 362, 140]];
 for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
   // rounded square mask with 1px anti-aliasing
   const r = 110, m = 16, cx = Math.min(Math.max(x, m + r), S - m - r), cy = Math.min(Math.max(y, m + r), S - m - r);

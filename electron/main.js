@@ -1,12 +1,19 @@
 // Desktop app: runs the local server inside Electron and shows it in a window.
 import { app, BrowserWindow, shell, Menu } from 'electron';
 import path from 'node:path';
+import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { startServer } from '../server/index.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 // A fixed port keeps your saved setup (browser storage is per port) between launches.
 const PREFERRED_PORT = 47831;
+
+// keep saved setups when the app was still called "AI CAM"
+const userData = path.join(app.getPath('appData'), 'Vanguard AI');
+const oldData = path.join(app.getPath('appData'), 'AI CAM');
+try { if (!fs.existsSync(userData) && fs.existsSync(oldData)) fs.cpSync(oldData, userData, { recursive: true }); } catch { /* start fresh */ }
+app.setPath('userData', userData);
 
 if (!app.requestSingleInstanceLock()) app.quit();
 
@@ -15,8 +22,7 @@ async function createWindow() {
   const port = await startServer(PREFERRED_PORT);
   win = new BrowserWindow({
     width: 1600, height: 960, minWidth: 1000, minHeight: 640,
-    backgroundColor: '#14171b', title: 'AI CAM', show: false,
-    icon: path.join(here, '..', 'build', 'icon.png'),
+    backgroundColor: '#14171b', title: 'Vanguard AI', show: false,
     webPreferences: { contextIsolation: true, sandbox: true },
   });
   Menu.setApplicationMenu(null);

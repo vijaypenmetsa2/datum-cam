@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AI CAM</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23ff7a1a'/%3E%3Cpath d='M6 17l4-10 4 10M8 13h4M16 7v10' stroke='white' stroke-width='2' fill='none'/%3E%3C/svg%3E" />
+  <title>Vanguard AI</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23ff7a1a'/%3E%3Cpath d='M7 7l5 11 5-11' stroke='white' stroke-width='2' fill='none'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/css/app.css" />
   <script type="importmap">
     { "imports": { "three": "/vendor/three/build/three.module.js", "three/addons/": "/vendor/three/examples/jsm/" } }
@@ -12,7 +12,7 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand"><span class="logo">A</span><span>AI&nbsp;CAM</span><span class="ws">MANUFACTURE</span></div>
+    <div class="brand"><span class="logo">V</span><span>VANGUARD&nbsp;AI</span><span class="ws">MANUFACTURE</span></div>
     <div class="project" id="projectName" contenteditable="true" spellcheck="false">Untitled setup</div>
     <div class="top-actions">
       <button class="ghost" id="btnOpenProject" title="Open project">__folder__</button>
@@ -43,6 +43,7 @@
       <div class="view-toggles" id="viewToggles"></div>
       <div class="pickbar hidden" id="pickbar"><span id="pickText">Click on the model to pick points</span><button id="pickUndo">Undo</button><button id="pickClear">Clear</button><button class="primary" id="pickDone">Done</button></div>
       <div class="simbar" id="simbar">
+        <span class="simtitle" id="simTitle"></span>
         <button class="ghost" id="simPlay" title="Play / pause">__simulate__</button>
         <input type="range" id="simSlider" min="0" max="1000" value="0" />
         <span class="simtime" id="simTime">0:00 / 0:00</span>

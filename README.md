@@ -1,6 +1,6 @@
-# AI CAM
+# Vanguard AI
 
-AI-assisted CAM for 3-axis CNC machines, with a Fusion 360-style interface.
+AI-assisted CAM for 3-axis CNC machines (formerly AI CAM), with a Fusion 360-style interface.
 Load your machine model and the AI reads its work envelope. Then load a part and the AI plans the toolpaths.
 A real toolpath engine computes every path and keeps each cut within your machine's limits. You can edit everything.
 
@@ -29,7 +29,7 @@ npm start       # → http://localhost:5173
 ### Desktop app (.exe)
 
 ```bash
-npm run dist    # → dist/AI-CAM-1.0.0-portable.exe (single file, no install)
+npm run dist    # → dist/Vanguard-AI-1.0.0-portable.exe (single file, no install)
 npm run app     # run the desktop window without packaging
 ```
 
