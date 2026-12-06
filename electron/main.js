@@ -1,5 +1,5 @@
 // Desktop app: runs the local server inside Electron and shows it in a window.
-import { app, BrowserWindow, shell, Menu } from 'electron';
+import { app, BrowserWindow, shell, Menu, dialog } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -9,17 +9,19 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 // A fixed port keeps your saved setup (browser storage is per port) between launches.
 const PREFERRED_PORT = 47831;
 
-// keep saved setups from the app's earlier names ("Datum CAM", "AI CAM")
+// keep saved setups from the app's earlier names ("Vanguard AI", "AI CAM")
 const userData = path.join(app.getPath('appData'), 'Datum CAM');
 try {
   if (!fs.existsSync(userData)) {
-    const old = ['Datum CAM', 'AI CAM'].map(n => path.join(app.getPath('appData'), n)).find(p => fs.existsSync(p));
+    const old = ['Vanguard AI', 'AI CAM'].map(n => path.join(app.getPath('appData'), n)).find(p => fs.existsSync(p));
     if (old) fs.cpSync(old, userData, { recursive: true });
   }
 } catch { /* start fresh */ }
 app.setPath('userData', userData);
 
-if (!app.requestSingleInstanceLock()) app.quit();
+// Only one copy runs: opening it again just brings the existing window to the front.
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) app.exit(0);
 
 let win = null;
 async function createWindow() {
@@ -41,5 +43,8 @@ async function createWindow() {
 }
 
 app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
-app.whenReady().then(createWindow);
+if (gotLock) app.whenReady().then(createWindow).catch(e => {
+  dialog.showErrorBox('Datum CAM could not start', String(e?.message || e));
+  app.exit(1);
+});
 app.on('window-all-closed', () => app.quit());

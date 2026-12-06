@@ -1,6 +1,7 @@
 import express from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { ask, status, extractJson, usage } from './ai.js';
@@ -20,6 +21,8 @@ app.use('/', express.static(path.join(root, 'public')));
 // packaged app: Three.js addons are copied to vendor/three-addons (see scripts/prepare-dist.mjs)
 app.use('/vendor/three/examples/jsm', express.static(path.join(root, 'vendor', 'three-addons')));
 app.use('/vendor/three', express.static(path.join(root, 'node_modules', 'three')));
+app.use('/vendor/fonts', express.static(path.join(root, 'node_modules', '@fontsource')));
+app.use('/assets', express.static(path.join(root, 'assets')));
 app.use('/samples', express.static(path.join(root, 'samples')));
 app.use('/vendor/occt', express.static(path.join(root, 'node_modules', 'occt-import-js', 'dist')));
 
@@ -83,13 +86,16 @@ app.post('/api/ai/ask', async (req, res) => {
 });
 
 // Start on `port`; if it is taken, fall back to any free port. Resolves to the port used.
+// (Express 5's app.listen also calls its callback on errors, so the server is created directly.)
 export function startServer(port = Number(process.env.PORT) || 5173) {
   return new Promise((resolve, reject) => {
-    const srv = app.listen(port, '127.0.0.1', () => resolve(srv.address().port));
-    srv.on('error', e => {
+    const srv = http.createServer(app);
+    srv.once('listening', () => resolve(srv.address().port));
+    srv.once('error', e => {
       if (e.code === 'EADDRINUSE' && port !== 0) startServer(0).then(resolve, reject);
       else reject(e);
     });
+    srv.listen(port, '127.0.0.1');
   });
 }
 

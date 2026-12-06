@@ -117,3 +117,9 @@ npm test        # engine smoke test, post-processor tests, gouge test on the dem
 | `public/js/cam/` | Toolpath engine: `field.js` geometry kernel, `strategies.js`, `link.js`, `features.js`, `worker.js` |
 | `public/js/app.js` | UI: browser tree, properties, dialogs, AI flows, simulation |
 | `public/js/post.js` | G-code post processors |
+
+## Credits
+
+- **Demo part:** "Circle Diamond Square Test" by cyberreefguru ([Printables](https://www.printables.com/model/50282-circle-diamond-square-test)), licensed CC BY-NC-SA 4.0. See `assets/demo/CREDITS.md`.
+- **Look and feel:** the colours are based on the "Graphite" and "Cupertino" theme tokens from [SolidCraft](https://github.com/tangency-labs/solidcraft) (MIT OR Apache-2.0). No SolidCraft icons, names or logos are used.
+- **Fonts:** IBM Plex Sans / Mono (SIL Open Font License 1.1) via @fontsource.

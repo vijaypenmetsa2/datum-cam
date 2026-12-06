@@ -63,13 +63,13 @@ export class Viewer {
     this.grid = this.makeGrid(400, 10);
     this.grid.position.z = z;
     this.scene.add(this.grid);
-    if (this.partEdges) this.partEdges.material.color.set(dark ? 0x1a1d22 : 0x5b6470);
+    if (this.partEdges) this.partEdges.material.color.set(dark ? 0x121416 : 0x393d44);
   }
 
   makeGrid(size, step) {
     const g = new THREE.Group();
     const light = this.dark === false;
-    const minor = new THREE.GridHelper(size, size / step, light ? 0xa9b1bb : 0x3a414b, light ? 0xc9ced5 : 0x2b3038);
+    const minor = new THREE.GridHelper(size, size / step, light ? 0xb5b8be : 0x393c42, light ? 0xd0d2d6 : 0x292b30);
     minor.rotation.x = Math.PI / 2; minor.material.transparent = true; minor.material.opacity = 0.55;
     g.add(minor);
     return g;

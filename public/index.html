@@ -5,6 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Datum CAM</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230a84ff'/%3E%3Cpath d='M8 6v12h3a6 6 0 0 0 0-12z' stroke='white' stroke-width='2' fill='none'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/vendor/fonts/ibm-plex-sans/400.css" />
+  <link rel="stylesheet" href="/vendor/fonts/ibm-plex-sans/500.css" />
+  <link rel="stylesheet" href="/vendor/fonts/ibm-plex-sans/600.css" />
+  <link rel="stylesheet" href="/vendor/fonts/ibm-plex-mono/400.css" />
   <link rel="stylesheet" href="/css/app.css" />
   <script type="importmap">
     { "imports": { "three": "/vendor/three/build/three.module.js", "three/addons/": "/vendor/three/examples/jsm/" } }
@@ -31,19 +35,18 @@
 
   <main class="workspace">
     <aside class="browser panel" id="browserPanel">
-      <div class="panel-head">BROWSER</div>
+      <div class="panel-head" id="browserHead" title="Click to collapse / expand"><span class="chev">▾</span>Browser<span class="sub" id="browserCount"></span></div>
       <div class="tree" id="tree"></div>
     </aside>
 
     <section class="viewport-wrap">
       <div id="viewport"></div>
-      <div class="viewcube" id="viewcube">
+      <div class="navbar"><div class="view-toggles" id="viewToggles"></div><span class="nav-sep"></span><div class="viewcube" id="viewcube">
         <button data-v="top">TOP</button><button data-v="front">FRONT</button><button data-v="right">RIGHT</button><button data-v="iso">ISO</button><button data-v="fit" title="Fit (double-click viewport)">FIT</button><button data-v="machine" title="Zoom out to the whole machine">MACHINE</button>
-      </div>
+      </div></div>
       <div class="legend">
         <span><i style="background:#3d9bff"></i>Cut</span><span><i style="background:#3ddc84"></i>Ramp/Lead</span><span><i style="background:#ffb02e"></i>Plunge</span><span><i class="dash"></i>Rapid</span>
       </div>
-      <div class="view-toggles" id="viewToggles"></div>
       <div class="pickbar hidden" id="pickbar"><span id="pickText">Click on the model to pick points</span><button id="pickUndo">Undo</button><button id="pickClear">Clear</button><button class="primary" id="pickDone">Done</button></div>
       <div class="simbar" id="simbar">
         <span class="simtitle" id="simTitle"></span>
@@ -71,6 +74,9 @@
   </main>
 
   <footer class="statusbar">
+    <span class="tl-label">Operations</span>
+    <button class="ghost tl-play" id="tlPlay" title="Simulate all operations">__simulate__</button>
+    <div class="timeline" id="timeline"></div>
     <span id="status">Ready</span>
     <span class="spacer"></span>
     <span id="envCheck"></span>

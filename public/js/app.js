@@ -281,37 +281,53 @@ function confirmDialog(title, text, okLabel = 'OK') {
 }
 
 // ------------------------------------------------------------------ ribbon
-const RIBBON = [
-  { label: 'SETUP', items: [{ id: 'machine', icon: 'machine', text: 'Machine', act: () => openMachineDialog() }, { id: 'part', icon: 'part', text: 'Part', act: () => importPart() }, { id: 'setup', icon: 'setup', text: 'Stock', act: () => select('setup') }] },
-  { label: '2D', ops: ['face', 'adaptive2d', 'pocket2d', 'contour2d'], more: '2D' },
-  { label: 'DRILLING', ops: ['drill', 'bore', 'thread'], more: 'Drilling' },
-  { label: '3D', ops: ['adaptive', 'steepShallow', 'parallel', 'scallop', 'contour'], more: '3D' },
-  { label: 'AI', items: [{ icon: 'ai', text: 'AI Toolpaths', ai: true, act: () => openPlanDialog() }, { icon: 'chat', text: 'Assistant', ai: true, act: () => toggleChat() }] },
-  { label: 'ACTIONS', items: [{ icon: 'generate', text: 'Generate', act: () => generateAll() }, { icon: 'simulate', text: 'Simulate All', act: () => startSim() }, { icon: 'post', text: 'Post', act: () => openPostDialog() }] },
-  { label: 'MANAGE', items: [{ icon: 'tools', text: 'Tools', act: () => openToolDialog() }] },
-];
+// Ribbon: workspace button + tabs (SolidCraft/Fusion style). Each tab lists its button groups.
+const RIBBON_TABS = {
+  Milling: [
+    { label: 'Setup', items: [{ icon: 'machine', text: 'Machine', act: () => openMachineDialog() }, { icon: 'part', text: 'Part', act: () => importPart() }, { icon: 'setup', text: 'Stock', act: () => select('setup') }] },
+    { label: '2D', ops: ['face', 'adaptive2d', 'pocket2d', 'contour2d'], more: '2D' },
+    { label: 'Drilling', ops: ['drill', 'bore', 'thread'], more: 'Drilling' },
+    { label: '3D', ops: ['adaptive', 'steepShallow', 'parallel', 'scallop', 'contour'], more: '3D' },
+    { label: 'AI', items: [{ icon: 'ai', text: 'AI Toolpaths', ai: true, act: () => openPlanDialog() }, { icon: 'chat', text: 'Assistant', ai: true, act: () => toggleChat() }] },
+    { label: 'Actions', items: [{ icon: 'generate', text: 'Generate', act: () => generateAll() }, { icon: 'simulate', text: 'Simulate All', act: () => startSim() }, { icon: 'post', text: 'Post', act: () => openPostDialog() }] },
+  ],
+  AI: [
+    { label: 'Plan', items: [{ icon: 'ai', text: 'AI Toolpaths', ai: true, act: () => openPlanDialog() }, { icon: 'chat', text: 'Assistant', ai: true, act: () => toggleChat() }] },
+    { label: 'Machine', items: [{ icon: 'machine', text: 'Set up machine', ai: true, act: () => openMachineDialog() }] },
+  ],
+  Manage: [
+    { label: 'Library', items: [{ icon: 'tools', text: 'Tools', act: () => openToolDialog() }, { icon: 'machine', text: 'Machine', act: () => openMachineDialog() }] },
+    { label: 'Output', items: [{ icon: 'simulate', text: 'Simulate All', act: () => startSim() }, { icon: 'post', text: 'Post', act: () => openPostDialog() }] },
+    { label: 'Project', items: [{ icon: 'save', text: 'Save file', act: () => $('#btnSaveProject').click() }, { icon: 'folder', text: 'Open file', act: () => $('#btnOpenProject').click() }] },
+  ],
+};
+let ribbonTab = 'Milling';
 function buildRibbon() {
-  const r = $('#ribbon'); r.innerHTML = '';
-  for (const g of RIBBON) {
+  const r = $('#ribbon');
+  r.innerHTML = `<div class="ws-btn" title="Workspace">${icon('drill', 24)}<b>Manufacture</b><small>Workspace</small></div>
+    <div class="rib-main"><div class="rib-tabs">${Object.keys(RIBBON_TABS).map(t => `<div class="rib-tab ${t === ribbonTab ? 'on' : ''}" data-t="${t}">${t}</div>`).join('')}</div><div class="rib-groups"></div></div>`;
+  r.querySelectorAll('.rib-tab').forEach(t => t.onclick = () => { ribbonTab = t.dataset.t; buildRibbon(); });
+  const holder = r.querySelector('.rib-groups');
+  for (const g of RIBBON_TABS[ribbonTab]) {
     const el = document.createElement('div'); el.className = 'rgroup';
     const btns = document.createElement('div'); btns.className = 'rbtns';
     for (const it of g.items || []) {
       const b = document.createElement('button'); b.className = 'rbtn' + (it.ai ? ' ai' : '');
-      b.innerHTML = icon(it.icon, 22) + `<span>${it.text}</span>`; b.onclick = it.act; btns.appendChild(b);
+      b.innerHTML = icon(it.icon, 21) + `<span>${it.text}</span>`; b.onclick = it.act; btns.appendChild(b);
     }
     for (const t of g.ops || []) {
       const b = document.createElement('button'); b.className = 'rbtn'; b.title = OPS[t].desc;
-      b.innerHTML = icon(OPS[t].icon, 22) + `<span>${OPS[t].name.replace('Adaptive Clearing', 'Adaptive').replace('Steep and Shallow', 'Steep/Shallow')}</span>`;
+      b.innerHTML = icon(OPS[t].icon, 21) + `<span>${OPS[t].name.replace('Adaptive Clearing', 'Adaptive').replace('Steep and Shallow', 'Steep/Shallow')}</span>`;
       b.onclick = () => addOp(t); btns.appendChild(b);
     }
     if (g.more) {
       const b = document.createElement('button'); b.className = 'rbtn drop';
-      b.innerHTML = icon('plus', 22) + '<span>More</span>';
+      b.innerHTML = icon('plus', 21) + '<span>More</span>';
       b.onclick = e => opMenu(e.currentTarget, g.more); btns.appendChild(b);
     }
     el.appendChild(btns);
     const lab = document.createElement('div'); lab.className = 'rlabel'; lab.textContent = g.label;
-    el.appendChild(lab); r.appendChild(el);
+    el.appendChild(lab); holder.appendChild(el);
   }
 }
 function opMenu(anchor, group) {
@@ -333,8 +349,19 @@ function opMenu(anchor, group) {
 }
 function closeMenus() { document.querySelectorAll('.menu').forEach(m => m.remove()); }
 
+// ------------------------------------------------------------------ operations timeline (bottom bar)
+function renderTimeline() {
+  const el = $('#timeline'); if (!el) return;
+  el.innerHTML = state.ops.map((o, i) => `<div class="tl-chip ${state.selected === o.id ? 'sel' : ''} ${failed(o) ? 'err' : ''} ${o.visible === false ? 'off' : ''}" data-id="${o.id}" title="${esc(o.name)}${o.stats ? ' · ' + fmtTime(o.stats.seconds) : ''} — click to select, double-click to simulate">${icon(OPS[o.type]?.icon, 13)}<span class="tl-n">${i + 1}</span><span>${esc(o.name)}</span></div>`).join('');
+  el.querySelectorAll('.tl-chip').forEach(c => { c.onclick = () => select(c.dataset.id); c.ondblclick = () => { const op = opById(c.dataset.id); if (op) startSim([op]); }; });
+  const cnt = $('#browserCount'); if (cnt) cnt.textContent = state.ops.length ? `${state.ops.length} ops` : '';
+}
+$('#browserHead').onclick = () => $('#browserPanel').classList.toggle('collapsed');
+$('#tlPlay').onclick = () => startSim();
+
 // ------------------------------------------------------------------ browser tree
 function renderTree() {
+  renderTimeline();
   const t = $('#tree'); t.innerHTML = '';
   const node = (html, d, sel, onclick, cls = '') => {
     const n = document.createElement('div'); n.className = `node ${cls} ${sel ? 'sel' : ''}`; n.style.setProperty('--d', d);
@@ -356,9 +383,13 @@ function renderTree() {
     const b = document.createElement('button'); b.className = 'primary cta'; b.innerHTML = icon('upload') + 'Import part (STL, STEP, OBJ…)'; b.onclick = importPart; t.appendChild(b);
     const d = document.createElement('button'); d.className = 'cta'; d.innerHTML = icon('part') + 'Try the demo part'; t.appendChild(d);
     d.onclick = async () => {
-      const r = await fetch('/samples/demo-part.stl');
-      if (!r.ok) return toast('Demo part missing — run: node scripts/make-sample.mjs', 'warn');
-      loadPartFile(new File([await r.blob()], 'demo-part.stl'), { units: 'mm' });
+      // Demo: "Circle Diamond Square Test" by cyberreefguru (printables.com/model/50282), CC BY-NC-SA.
+      let r = await fetch('/assets/demo/circle-diamond-square.stl');
+      let name = 'circle-diamond-square.stl';
+      if (!r.ok) { r = await fetch('/samples/demo-part.stl'); name = 'demo-part.stl'; }
+      if (!r.ok) return toast('Demo part missing', 'warn');
+      await loadPartFile(new File([await r.blob()], name), { units: 'mm' });
+      if (name.startsWith('circle')) toast('Demo part: “Circle Diamond Square Test” by cyberreefguru on Printables (CC BY-NC-SA 4.0)', 'ok');
     };
   }
   const tot = totalTime();
