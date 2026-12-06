@@ -1,7 +1,7 @@
-# Vanguard AI
+# Datum CAM
 
-AI-assisted CAM for 3-axis CNC machines (formerly AI CAM), with a Fusion 360-style interface.
-Load your machine model and the AI reads its work envelope. Then load a part and the AI plans the toolpaths.
+AI-assisted CAM for 3-axis CNC machines, with a Fusion 360-style interface.
+Tell it what your machine is (or load a 3D model of it) and the AI sets up its size and safe limits. Then load a part and the AI plans the toolpaths.
 A real toolpath engine computes every path and keeps each cut within your machine's limits. You can edit everything.
 
 **No API costs.** The AI runs through the official command-line tools of the subscriptions you already have:
@@ -14,7 +14,15 @@ A real toolpath engine computes every path and keeps each cut within your machin
 The server removes `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` from the CLIs' environment.
 They therefore always use your subscription login and never pay-per-token API billing.
 
-## Quick start
+## Download (Windows)
+
+Get **Datum-CAM-<version>-portable.exe** from the [latest release](../../releases/latest) and double-click it. No install is needed.
+
+- **First launch:** it takes a few seconds to unpack.
+- **SmartScreen:** the app is unsigned, so Windows may warn you. Click *More info → Run anyway*.
+- **AI:** you need [Claude Code](https://claude.com/claude-code) and/or the [Codex CLI](https://github.com/openai/codex) installed and signed in once with your subscription.
+
+## Quick start (from source)
 
 ```bash
 # 1. one-time: sign in to the CLIs you want to use
@@ -29,7 +37,7 @@ npm start       # → http://localhost:5173
 ### Desktop app (.exe)
 
 ```bash
-npm run dist    # → dist/Vanguard-AI-1.0.0-portable.exe (single file, no install)
+npm run dist    # → dist/Datum-CAM-1.0.0-portable.exe (single file, no install)
 npm run app     # run the desktop window without packaging
 ```
 
@@ -40,15 +48,17 @@ Requires Node.js 20+. The server listens on `127.0.0.1` only. It rejects request
 
 ## Workflow
 
-1. **Machine.** Ribbon → *Machine*. Drop in your CNC machine model (STL, STEP, OBJ, GLB, 3MF or IGES) and click **Analyze with AI**.
-   The model is rendered from 4 views, its flat surfaces (bed, rails) are measured, and the AI returns the machine type, the work envelope, the table height and suggested limits.
-   Review the values, then save. You can also skip the model and type in your travels.
+1. **Machine.** Ribbon → *Machine*. Type what your machine is, e.g. "PrintNC 330x330mm, 150mm Z, grblHAL", and click **Set up my machine**.
+   The AI fills in the travel, the controller and safe cutting limits.
+   As an option, you can also drop in a 3D model of the machine (STL, STEP, OBJ, GLB, 3MF or IGES). The AI then reads its work envelope and table height from 4 rendered views and the measured flat surfaces.
 2. **Cutting limits.** In the same dialog, set the maximum feed for XY and Z, the rapid rate, the spindle RPM range, and the maximum depth of cut (in mm and as a multiple of tool diameter).
    Also set the maximum width of cut, the maximum full-width slotting depth and the maximum tool diameter.
    **Every toolpath is clamped to these limits**, and each clamp is reported as a warning on the operation.
 3. **Part.** Import a part (STL, STEP, OBJ…) or click *Try the demo part*. Then set the stock, the material and the work origin (G54).
    Feature recognition runs automatically and finds holes, flat levels, enclosed pockets and steep or freeform areas.
-4. **AI Plan.** The AI receives the renders, the feature analysis, your tool library and your machine limits. It returns an ordered operation list with tools, parameters, feeds and its reasoning.
+4. **AI Toolpaths.** The AI receives the renders, the feature analysis, your tool library and your machine limits. It returns an ordered operation list with tools, parameters, feeds and its reasoning.
+   While it works you see a progress bar with the time left, live status updates from the AI and a **Cancel** button.
+   Any operation that fails is sent back to the AI to fix automatically. When generation finishes you see the total cycle time and the number of tool changes.
    Apply the plan and the toolpaths are generated.
 5. **Customize.** Every operation has Fusion-style tabs: Tool/Feeds, Geometry, Heights, Passes and Linking.
    Edits regenerate the path live. The **AI Assistant** chat can also make changes, for example "use a 3 mm ball for the dome" or "add tabs to the cut-out".

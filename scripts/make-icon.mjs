@@ -1,4 +1,4 @@
-// Generates build/icon.png (512x512) — orange rounded tile with a white "V" (Vanguard).
+// Generates build/icon.png (512x512) — orange rounded tile with a white "D" (Datum CAM).
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 
@@ -7,7 +7,11 @@ const segDist = (x, y, ax, ay, bx, by) => {
   const dx = bx - ax, dy = by - ay, t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)));
   return Math.hypot(x - ax - dx * t, y - ay - dy * t);
 };
-const strokes = [[150, 140, 256, 380], [256, 380, 362, 140]];
+const strokes = [[175, 135, 175, 377], [175, 135, 250, 135], [175, 377, 250, 377]];
+for (let k = 0; k < 32; k++) {
+  const a0 = -Math.PI / 2 + Math.PI * k / 32, a1 = -Math.PI / 2 + Math.PI * (k + 1) / 32;
+  strokes.push([250 + 110 * Math.cos(a0), 256 + 121 * Math.sin(a0), 250 + 110 * Math.cos(a1), 256 + 121 * Math.sin(a1)]);
+}
 for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
   // rounded square mask with 1px anti-aliasing
   const r = 110, m = 16, cx = Math.min(Math.max(x, m + r), S - m - r), cy = Math.min(Math.max(y, m + r), S - m - r);

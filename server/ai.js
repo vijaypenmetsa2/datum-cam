@@ -92,7 +92,7 @@ function run(cmd, args, { input, cwd, timeoutMs = 600000, onLine, signal }) {
 }
 
 function writeImages(images) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vanguard-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'datum-'));
   const files = (images || []).map((img, i) => {
     const m = /^data:image\/(png|jpeg|jpg|webp);base64,(.+)$/s.exec(img.data || '');
     if (!m) return null;

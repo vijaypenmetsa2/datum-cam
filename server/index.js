@@ -70,5 +70,5 @@ export function startServer(port = Number(process.env.PORT) || 5173) {
 
 // `npm start` / `node server/index.js`
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  startServer().then(p => console.log(`Vanguard AI running at http://localhost:${p}`));
+  startServer().then(p => console.log(`Datum CAM running at http://localhost:${p}`));
 }

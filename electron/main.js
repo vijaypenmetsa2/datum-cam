@@ -9,10 +9,14 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 // A fixed port keeps your saved setup (browser storage is per port) between launches.
 const PREFERRED_PORT = 47831;
 
-// keep saved setups when the app was still called "AI CAM"
-const userData = path.join(app.getPath('appData'), 'Vanguard AI');
-const oldData = path.join(app.getPath('appData'), 'AI CAM');
-try { if (!fs.existsSync(userData) && fs.existsSync(oldData)) fs.cpSync(oldData, userData, { recursive: true }); } catch { /* start fresh */ }
+// keep saved setups from the app's earlier names ("Datum CAM", "AI CAM")
+const userData = path.join(app.getPath('appData'), 'Datum CAM');
+try {
+  if (!fs.existsSync(userData)) {
+    const old = ['Datum CAM', 'AI CAM'].map(n => path.join(app.getPath('appData'), n)).find(p => fs.existsSync(p));
+    if (old) fs.cpSync(old, userData, { recursive: true });
+  }
+} catch { /* start fresh */ }
 app.setPath('userData', userData);
 
 if (!app.requestSingleInstanceLock()) app.quit();
@@ -22,7 +26,7 @@ async function createWindow() {
   const port = await startServer(PREFERRED_PORT);
   win = new BrowserWindow({
     width: 1600, height: 960, minWidth: 1000, minHeight: 640,
-    backgroundColor: '#14171b', title: 'Vanguard AI', show: false,
+    backgroundColor: '#14171b', title: 'Datum CAM', show: false,
     webPreferences: { contextIsolation: true, sandbox: true },
   });
   Menu.setApplicationMenu(null);

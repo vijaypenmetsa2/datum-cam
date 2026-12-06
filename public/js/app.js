@@ -647,7 +647,7 @@ async function runFixQueue(ops, panel) {
   if (!fixQueue.size) return;
   fixing = true;
   const own = !panel;
-  panel = panel || new TaskPanel('Vanguard AI is fixing a failed toolpath', { cancel: true });
+  panel = panel || new TaskPanel('Datum CAM is fixing a failed toolpath', { cancel: true });
   while (fixQueue.size && !panel.cancelled) {
     const op = fixQueue.values().next().value; fixQueue.delete(op);
     if (!state.ops.includes(op) || !failed(op)) continue;
@@ -885,7 +885,7 @@ function openMachineDialog() {
   const dlg = modal({
     title: 'Machine setup', iconName: 'machine',
     body: `<div class="cols"><div>
-      <div class="ai-card"><b>${icon('ai', 15)} Tell Vanguard AI what your machine is</b>
+      <div class="ai-card"><b>${icon('ai', 15)} Tell Datum CAM what your machine is</b>
         <textarea id="mDesc" rows="3" style="width:100%;margin:8px 0" placeholder="e.g. my machine is a PrintNC with 330x330mm and 150mm Z and I use grblHAL">${esc(m.description || '')}</textarea>
         <button class="primary" id="mDescribe">${icon('spark', 15)}Set up my machine</button>
         <p style="margin-top:8px">${aiName()} fills in the travel, controller and safe cutting limits. You can change anything on the right.</p></div>
@@ -946,7 +946,7 @@ function openMachineDialog() {
     readForm();
     if (!m.description.trim()) return toast('Type what your machine is first', 'warn');
     closeModal();
-    const panel = new TaskPanel('Vanguard AI is setting up your machine');
+    const panel = new TaskPanel('Datum CAM is setting up your machine');
     try {
       const r = await runAI(panel, { kind: 'describe', label: `${aiName()} is looking up your machine`, prompt: machineDescribePrompt({ description: m.description }) });
       const j = r.json;
@@ -967,7 +967,7 @@ function openMachineDialog() {
   dlg.querySelector('#mAnalyze').onclick = async () => {
     readForm();
     closeModal();
-    const panel = new TaskPanel('Vanguard AI is reading your machine model');
+    const panel = new TaskPanel('Datum CAM is reading your machine model');
     try {
       panel.phase('Rendering 4 views of the machine', { from: 0, to: 0.05, expectedMs: 800 });
       const prevView = { ...state.view };
@@ -1147,7 +1147,7 @@ function openPlanDialog() {
         <label>Existing operations</label><select id="aRep"><option value="replace">Replace them</option><option value="append">Keep and append</option></select>
         <label class="wide">Anything the AI should know</label><textarea id="aNotes" class="wide" rows="3" placeholder="e.g. held in a vise, no tabs needed, cosmetic top surface"></textarea>
       </div>
-      <div class="ai-card"><p>${icon('ai', 15)} ${aiName()} looks at your part, its holes/pockets/flat areas, your tools and your machine's limits, then picks the operations. Vanguard computes the exact toolpaths, keeps every cut inside your machine's limits, and lets the AI fix anything that fails.</p></div>`,
+      <div class="ai-card"><p>${icon('ai', 15)} ${aiName()} looks at your part, its holes/pockets/flat areas, your tools and your machine's limits, then picks the operations. Datum CAM computes the exact toolpaths, keeps every cut inside your machine's limits, and lets the AI fix anything that fails.</p></div>`,
     foot: `<button id="aCancel">Cancel</button><button class="primary" id="aRun">${icon('spark', 15)}Generate AI toolpaths</button>`,
   });
   dlg.querySelector('#aCancel').onclick = closeModal;
@@ -1160,7 +1160,7 @@ function openPlanDialog() {
 }
 
 async function runPlan({ quality, notes, mode }) {
-  const panel = new TaskPanel('Vanguard AI is generating your toolpaths');
+  const panel = new TaskPanel('Datum CAM is generating your toolpaths');
   try {
     panel.phase('Analysing the part', { from: 0, to: 0.04, expectedMs: 2500 });
     const summary = state.summary || await analyzePart();
@@ -1275,7 +1275,7 @@ function chatContext() {
 async function sendChat(text) {
   addChat('user', text);
   const history = state.chat.filter(c => c.role !== 'sys').slice(-8, -1);
-  const panel = new TaskPanel('Vanguard AI is thinking');
+  const panel = new TaskPanel('Datum CAM is thinking');
   try {
     const r = await runAI(panel, { kind: 'chat', prompt: chatPrompt({ message: text, context: chatContext(), history }) });
     panel.close();
@@ -1374,7 +1374,7 @@ $('#btnSaveProject').onclick = async () => {
   if (pf) o.partFile = { name: pf.name, units: pf.units, upAxis: pf.upAxis, rotation: pf.rotation, data: await blobToB64(pf.blob) };
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([JSON.stringify(o)], { type: 'application/json' }));
-  a.download = `${($('#projectName').textContent || 'project').replace(/[^\w.-]+/g, '_')}.vanguard.json`; a.click();
+  a.download = `${($('#projectName').textContent || 'project').replace(/[^\w.-]+/g, '_')}.datum.json`; a.click();
   toast('Project saved (machine model not included)', 'ok');
 };
 $('#btnOpenProject').onclick = () => {
@@ -1437,6 +1437,6 @@ renderTree(); renderProps(); refreshScene();
 await restore();
 setProvider(state.provider);
 renderTree(); renderProps(); refreshScene();
-if (state.part) { viewer.fit(new THREE.Vector3(1, -1.2, 0.9)); generateAll(); }
+if (state.part) { viewer.fit(new THREE.Vector3(1, -1.2, 0.9)); for (const op of state.ops) generateOp(op, { noFix: true }); } // quiet regenerate of saved work
 else viewer.fit(new THREE.Vector3(1, -1.2, 0.9));
 checkAI();

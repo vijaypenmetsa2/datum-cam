@@ -38,7 +38,7 @@ for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) {
   }
 }
 const buf = Buffer.alloc(84 + tris.length * 50);
-buf.write('Vanguard AI demo part', 0);
+buf.write('Datum CAM demo part', 0);
 buf.writeUInt32LE(tris.length, 80);
 let o = 84;
 for (const [a, b, c] of tris) {
