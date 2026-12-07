@@ -1584,10 +1584,21 @@ function applyPlanOps(plan, mode) {
   state.lastPlan = plan;
   const idMap = addToolsFrom(plan.newTools);
   if (mode === 'replace') { for (const op of state.ops) viewer.removeToolpath(op.id); state.ops = []; }
+  const added = [];
   for (const o of plan.operations) {
     if (!OPS[o.type]) continue;
     const toolId = idMap[o.toolId] || (toolById(o.toolId) ? o.toolId : null) || state.tools.find(t => t.number === Number(String(o.toolId).replace(/\D/g, '')))?.id;
-    addOp(o.type, { name: o.name, toolId, params: cleanParams(o.type, o.params), feeds: o.feeds, reason: o.reason, noSelect: true, noGenerate: true });
+    const op = addOp(o.type, { name: o.name, toolId, params: cleanParams(o.type, o.params), feeds: o.feeds, reason: o.reason, noSelect: true, noGenerate: true });
+    if (op) added.push(op);
+  }
+  // safety net: roughing that leaves radial stock must be followed by a wall finisher
+  const ROUGH = new Set(['adaptive', 'adaptive2d', 'pocket', 'pocket2d']);
+  const FINISH = new Set(['contour2d', 'contour', 'steepShallow', 'scallop', 'pencil']);
+  let lastRough = -1;
+  added.forEach((op, i) => { if (ROUGH.has(op.type) && Number(op.params.radialLeave) > 0) lastRough = i; });
+  if (lastRough >= 0 && !added.slice(lastRough + 1).some(op => FINISH.has(op.type))) {
+    const op = addOp('contour', { toolId: added[lastRough].toolId, params: { radialLeave: 0, axialLeave: 0 }, reason: 'Finishing pass for the walls left with stock by roughing', noSelect: true, noGenerate: true });
+    if (op) toast('Added a finishing pass so walls come out sharp.');
   }
   renderTree(); persist();
   if (state.ops[0]) select(state.ops[0].id);

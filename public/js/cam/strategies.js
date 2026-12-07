@@ -287,7 +287,11 @@ function contour2d(ctx) {
   const nFin = Math.max(1, Math.round(Number(q.finishPasses) || 1));
   const offsets = [];
   for (let i = nFin - 1; i >= 0; i--) offsets.push(R + q.radialLeave + g.res * 0.71 + i * q.stepover);
-  const loopsByOff = offsets.map(o => isoLoops(D, g, o, g.res * 3).map(c => orient(simplify(c.pts, q.tolerance * 0.5), fD, false, climb)));
+  const snapOff = o => R + q.radialLeave + (o - (R + q.radialLeave + g.res * 0.71)); // same offset without the grid pad
+  const loopsByOff = offsets.map(o => isoLoops(D, g, o, g.res * 3).map(c => {
+    const exact = trueCircle(c.pts, ctx, bottom, snapOff(o), q.tolerance);
+    return orient(exact || simplify(c.pts, q.tolerance * 0.5), fD, false, climb);
+  }));
   // onion skin: stop a thin layer above the bottom so parts stay attached; optional final pass removes it
   const onion = Math.max(0, Number(q.onionSkin) || 0);
   const levels = levelsFrom(top, bottom + q.axialLeave + onion, q.stepdown);
@@ -306,6 +310,73 @@ function contour2d(ctx) {
     zPrev = z;
   }
   return { passes, cl: null, stayDown: q.stayDown, ordered: 'as-is' };
+}
+
+// Least-squares (Kasa) circle fit. Returns { cx, cy, r, err } (err = worst radial residual).
+function fitCircle(pts) {
+  const n = pts.length;
+  let mx = 0, my = 0;
+  for (const p of pts) { mx += p[0]; my += p[1]; }
+  mx /= n; my /= n;
+  let suu = 0, svv = 0, suv = 0, suuu = 0, svvv = 0, suvv = 0, svuu = 0;
+  for (const p of pts) {
+    const u = p[0] - mx, v = p[1] - my;
+    suu += u * u; svv += v * v; suv += u * v;
+    suuu += u * u * u; svvv += v * v * v; suvv += u * v * v; svuu += v * u * u;
+  }
+  const det = suu * svv - suv * suv;
+  if (Math.abs(det) < 1e-12) return null;
+  const a = 0.5 * (suuu + suvv), b = 0.5 * (svvv + svuu);
+  const uc = (a * svv - b * suv) / det, vc = (b * suu - a * suv) / det;
+  const cx = mx + uc, cy = my + vc;
+  const r = Math.sqrt(uc * uc + vc * vc + (suu + svv) / n);
+  let err = 0;
+  for (const p of pts) err = Math.max(err, Math.abs(Math.hypot(p[0] - cx, p[1] - cy) - r));
+  return { cx, cy, r, err };
+}
+
+// A grid contour loop that is really a circle (round boss or hole) is replaced by an exact circle
+// at the true offset, measured from the part mesh, so round features come out round and to size.
+// Returns null when the loop is not a circle (it is then used as is).
+function trueCircle(pts, ctx, bottom, off, tolerance) {
+  const g = ctx.H;
+  if (!ctx.tris || pts.length < 16) return null;
+  const c = fitCircle(pts);
+  if (!c || c.r < g.res * 4 || c.err > Math.max(g.res, 0.02)) return null;
+  // material inside the loop = boss (cut outside it); otherwise a hole (cut inside it)
+  // (sampled just past the wall on each side, since a round boss can have a hole in its middle)
+  let inside = 0, outside = 0;
+  for (let k = 0; k < 16; k++) {
+    const a = k * Math.PI / 8, ca = Math.cos(a), sa = Math.sin(a), ri = c.r - off - g.res * 2, ro = c.r + off + g.res * 2;
+    if (ri > 0 && sample(g, c.cx + ri * ca, c.cy + ri * sa) > bottom + 1e-3) inside++;
+    if (sample(g, c.cx + ro * ca, c.cy + ro * sa) > bottom + 1e-3) outside++;
+  }
+  if (inside === outside) return null;
+  const boss = inside > outside;
+  const rGuess = boss ? c.r - off : c.r + off;
+  if (rGuess <= 0) return null;
+  // mesh vertices on that circle give its true radius
+  const T = ctx.tris, band = Math.max(g.res * 3, 0.3);
+  let cnt = 0, rmin = Infinity, rmax = 0;
+  const angles = new Set();
+  for (let i = 0; i < T.length; i += 3) {
+    if (T[i + 2] <= bottom + 1e-3) continue;
+    const d = Math.hypot(T[i] - c.cx, T[i + 1] - c.cy);
+    if (Math.abs(d - rGuess) > band) continue;
+    cnt++; rmin = Math.min(rmin, d); rmax = Math.max(rmax, d);
+    angles.add(Math.round(Math.atan2(T[i + 1] - c.cy, T[i] - c.cx) * 36 / Math.PI));
+  }
+  // need vertices all the way round and all at one radius
+  if (cnt < 8 || angles.size < 24 || rmax - rmin > Math.max(g.res, 0.05)) return null;
+  // facets of a tessellated hole sit inside the vertex circle by the chord sagitta
+  const nSeg = Math.max(8, angles.size);
+  const rWall = boss ? rmax : rmin * Math.cos(Math.PI / nSeg);
+  const safety = 0.005;
+  const r = boss ? rWall + off + safety : rWall - off - safety;
+  if (r <= 0 || Math.abs(r - c.r) > g.res * 2 + 0.05) return null;
+  // point spacing from the chord tolerance
+  const step = Math.max(0.02, Math.min(1, Math.sqrt(8 * r * Math.max(0.001, tolerance || 0.01))));
+  return circleLoop(c.cx, c.cy, r, step, true);
 }
 
 function fillHoles(mask, nx, ny) {

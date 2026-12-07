@@ -94,7 +94,7 @@ ${JSON.stringify(tools.map(t => ({ id: t.id, number: t.number, type: t.type, dia
 AVAILABLE OPERATIONS (Fusion 360-style). Params are optional; omit to use automatic values. Heights "top"/"bottom" are absolute Z in the frame above. stepover/stepdown in mm.
 ${opCatalog()}
 
-Rules: order operations as they should run (facing, roughing, rest/semi-finish, finishing, drilling/holes, chamfer). Choose tools that physically fit the features (tool radius vs. internal corners & hole sizes; flute length vs. depth). Respect machine limits (stepdown <= maxDOC, stepover <= maxWOC, slotting depth <= maxSlotDepth, rpm/feeds in range). Leave stock on roughing when finishing follows. Keep it practical for the machine type.
+Rules: order operations as they should run (facing, roughing, rest/semi-finish, finishing, drilling/holes, chamfer). Choose tools that physically fit the features (tool radius vs. internal corners & hole sizes; flute length vs. depth). Respect machine limits (stepdown <= maxDOC, stepover <= maxWOC, slotting depth <= maxSlotDepth, rpm/feeds in range). Leave stock on roughing when finishing follows. When roughing leaves radial stock, always follow it with a wall-finishing pass (2D Contour for prismatic walls, Contour/waterline for 3D walls) using a tool that fits the smallest internal corner. Keep it practical for the machine type.
 
 ${STATUS_RULE}
 JSON format:

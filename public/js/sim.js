@@ -3,7 +3,7 @@ import * as THREE from 'three';
 import { toolProfile } from './cam/field.js';
 
 export class StockSim {
-  constructor(stock, maxCells = 300000) {
+  constructor(stock, maxCells = 600000) {
     this.stock = stock;
     const w = stock.xmax - stock.xmin, h = stock.ymax - stock.ymin;
     this.res = Math.max(0.1, Math.sqrt(w * h / maxCells));
@@ -23,7 +23,7 @@ export class StockSim {
     const colors = new Float32Array(this.pos.count * 3);
     geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     this.colors = geo.attributes.color;
-    const mat = new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, metalness: 0.25, roughness: 0.55, side: THREE.DoubleSide });
+    const mat = new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: false, metalness: 0.25, roughness: 0.55, side: THREE.DoubleSide });
     this.mesh = new THREE.Mesh(geo, mat);
     // side skirt so the block reads as a solid
     this.skirt = this.makeSkirt();
@@ -52,26 +52,26 @@ export class StockSim {
 
   setTool(tool) {
     this.tool = tool;
-    const R = tool.diameter / 2, prof = toolProfile(tool);
-    const ni = Math.ceil(R / this.rx), nj = Math.ceil(R / this.ry);
-    const offs = [];
-    for (let dj = -nj; dj <= nj; dj++) for (let di = -ni; di <= ni; di++) {
-      const rho = Math.hypot(di * this.rx, dj * this.ry);
-      if (rho <= R) offs.push(di, dj, prof(rho));
-    }
-    this.offs = offs;
+    this.R = tool.diameter / 2;
+    this.prof = toolProfile(tool);
   }
 
+  // exact sub-cell stamp: each cell's distance is measured from the true (x,y)
   stamp(x, y, z) {
-    const s = this.stock, o = this.offs;
+    const s = this.stock, R = this.R, prof = this.prof;
     if (z >= s.zmax) return;
-    const ci = Math.round((x - s.xmin) / this.rx), cj = Math.round((y - s.ymin) / this.ry);
-    const { nx, ny, h } = this;
-    for (let k = 0; k < o.length; k += 3) {
-      const i = ci + o[k], j = cj + o[k + 1];
-      if (i < 0 || j < 0 || i >= nx || j >= ny) continue;
-      const zz = z + o[k + 2], idx = j * nx + i;
-      if (zz < h[idx]) { h[idx] = zz; this.dirty = true; this.owner[idx] = this.cur; }
+    const { nx, ny, h, rx, ry } = this;
+    const i0 = Math.max(0, Math.ceil((x - R - s.xmin) / rx)), i1 = Math.min(nx - 1, Math.floor((x + R - s.xmin) / rx));
+    const j0 = Math.max(0, Math.ceil((y - R - s.ymin) / ry)), j1 = Math.min(ny - 1, Math.floor((y + R - s.ymin) / ry));
+    const R2 = R * R;
+    for (let j = j0; j <= j1; j++) {
+      const dy = s.ymin + j * ry - y, dy2 = dy * dy, row = j * nx;
+      for (let i = i0; i <= i1; i++) {
+        const dx = s.xmin + i * rx - x, d2 = dx * dx + dy2;
+        if (d2 > R2) continue;
+        const zz = z + prof(Math.sqrt(d2)), idx = row + i;
+        if (zz < h[idx]) { h[idx] = zz; this.dirty = true; this.owner[idx] = this.cur; }
+      }
     }
   }
 
@@ -99,6 +99,7 @@ export class StockSim {
       colors.setXYZ(v, r, g, b);
     }
     pos.needsUpdate = true; colors.needsUpdate = true;
+    this.geo.computeVertexNormals();
     this.geo.computeBoundingSphere();
     this.dirty = false;
   }

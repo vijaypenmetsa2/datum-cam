@@ -41,6 +41,13 @@ function autoRes(type, tool, q, stock, margin) {
   const finishing = !['face', 'adaptive', 'adaptive2d', 'pocket', 'pocket2d', 'drill', 'bore', 'thread', 'circular'].includes(type);
   let r = Number(q.resolution) > 0 ? Number(q.resolution) : (finishing ? Math.min(D / 24, Math.max(q.stepover / 3, 0.05)) : Math.min(D / 12, Math.max(q.stepover / 2, 0.1)));
   if (type === 'vcarve') r = Math.min(r, Math.max(0.05, q.stepover / 2));
+  if (!(Number(q.resolution) > 0)) {
+    // the grid pads every wall by ~0.7 x resolution, so the passes that cut the final wall need a fine grid
+    // (flat tools only: they cut the sharp vertical walls; ball/bull/V finishing keeps its stepover-based grid)
+    const flatTool = !['ball', 'bull', 'vbit', 'chamfer', 'spot', 'drill'].includes(tool.type);
+    if (finishing && flatTool) r = Math.min(r, D / 30, 0.1);
+    else r = Math.min(r, D / 16, 0.25);
+  }
   r = Math.max(0.04, Math.min(r, 1));
   const area = (stock.xmax - stock.xmin + 2 * margin) * (stock.ymax - stock.ymin + 2 * margin);
   const flat = !['ball', 'bull', 'vbit', 'chamfer', 'spot', 'drill'].includes(tool.type);
@@ -228,7 +235,7 @@ function generate(msg) {
   const Hfix = withFixtures(H, fixtures, clear);
   const topRef = Math.max(stock.zmax, ...(fixtures || []).map(f => f.ztop));
   const useRemain = msg.useRemain && remain;
-  const ctx = { H, Hfix: fixtures?.length ? Hfix : null, tool, q, stock, part: model.bounds, warn, holes: null, fixtures: fixtures || [], remain: useRemain ? remain.grid : null };
+  const ctx = { H, Hfix: fixtures?.length ? Hfix : null, tool, q, stock, part: model.bounds, tris: model.tris, warn, holes: null, fixtures: fixtures || [], remain: useRemain ? remain.grid : null };
   if (q.restOnly && !useRemain) warn.push('Rest machining needs the operations before this one — generate all to apply it');
   const out = runStrategy(op.type, ctx);
   let moves, travelSaved = 0;
