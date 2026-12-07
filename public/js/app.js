@@ -1596,10 +1596,19 @@ function applyPlanOps(plan, mode) {
   const FINISH = new Set(['contour2d', 'contour', 'steepShallow', 'scallop', 'pencil']);
   let lastRough = -1;
   added.forEach((op, i) => { if (ROUGH.has(op.type) && Number(op.params.radialLeave) > 0) lastRough = i; });
-  if (lastRough >= 0 && !added.slice(lastRough + 1).some(op => FINISH.has(op.type))) {
-    const op = addOp('contour', { toolId: added[lastRough].toolId, params: { radialLeave: 0, axialLeave: 0 }, reason: 'Finishing pass for the walls left with stock by roughing', noSelect: true, noGenerate: true });
-    if (op) toast('Added a finishing pass so walls come out sharp.');
+  // ...and roughing that leaves axial stock must be followed by a flat-top finisher (flat levels above the part bottom)
+  let lastAx = -1;
+  added.forEach((op, i) => { if (ROUGH.has(op.type) && Number(op.params.axialLeave) > 0) lastAx = i; });
+  const pb = state.part?.bounds;
+  const hasFlats = (state.summary?.flatLevels || []).some(f => !pb || f.z > pb.zmin + 0.05);
+  let addedWalls = false, addedTops = false;
+  if (lastAx >= 0 && hasFlats && !added.slice(lastAx + 1).some(op => op.type === 'flat' || op.type === 'face')) {
+    addedTops = !!addOp('flat', { toolId: added[lastAx].toolId, params: { axialLeave: 0, radialLeave: 0 }, reason: 'Finishing pass for the flat tops left with stock by roughing', noSelect: true, noGenerate: true });
   }
+  if (lastRough >= 0 && !added.slice(lastRough + 1).some(op => FINISH.has(op.type))) {
+    addedWalls = !!addOp('contour', { toolId: added[lastRough].toolId, params: { radialLeave: 0, axialLeave: 0 }, reason: 'Finishing pass for the walls left with stock by roughing', noSelect: true, noGenerate: true });
+  }
+  if (addedWalls || addedTops) toast(addedWalls && addedTops ? 'Added finishing passes so walls and flat tops come out to size.' : addedWalls ? 'Added a finishing pass so walls come out to size.' : 'Added a finishing pass so flat tops come out to size.');
   renderTree(); persist();
   if (state.ops[0]) select(state.ops[0].id);
 }

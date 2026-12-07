@@ -68,8 +68,6 @@ input[type=checkbox], input[type=range] { accent-color: var(--accent); }
 
 /* ---------- app bar (document tabs) */
 .topbar { height: 38px; flex: none; display: flex; align-items: stretch; gap: 10px; padding: 0 8px; background: var(--app-bar); color: var(--app-bar-text); }
-.brand { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13px; flex: none; padding-right: 6px; border-right: 1px solid var(--app-sep); margin: 7px 0; }
-.logo { width: 20px; height: 20px; border-radius: 5px; display: grid; place-items: center; color: #fff; font-size: 12px; font-weight: 700; background: linear-gradient(160deg, #4aa3d8, #245674); }
 .projbar { flex: 1; min-width: 0; display: flex; align-items: flex-end; gap: 2px; overflow-x: auto; scrollbar-width: none; }
 .projbar::-webkit-scrollbar { display: none; }
 .ptab {

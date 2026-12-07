@@ -3,10 +3,10 @@ import * as THREE from 'three';
 import { toolProfile } from './cam/field.js';
 
 export class StockSim {
-  constructor(stock, maxCells = 600000) {
+  constructor(stock, maxCells = 2000000) {
     this.stock = stock;
     const w = stock.xmax - stock.xmin, h = stock.ymax - stock.ymin;
-    this.res = Math.max(0.1, Math.sqrt(w * h / maxCells));
+    this.res = Math.max(0.04, Math.sqrt(w * h / maxCells));
     this.nx = Math.max(2, Math.round(w / this.res) + 1);
     this.ny = Math.max(2, Math.round(h / this.res) + 1);
     this.rx = w / (this.nx - 1); this.ry = h / (this.ny - 1);
@@ -23,15 +23,24 @@ export class StockSim {
     const colors = new Float32Array(this.pos.count * 3);
     geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     this.colors = geo.attributes.color;
+    const normals = new Float32Array(this.pos.count * 3);
+    for (let q = 2; q < normals.length; q += 3) normals[q] = 1;
+    geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+    this.normals = geo.attributes.normal;
+    // bounding sphere of the stock box, computed once (heights never leave the box)
+    geo.boundingSphere = new THREE.Box3(new THREE.Vector3(stock.xmin, stock.ymin, stock.zmin), new THREE.Vector3(stock.xmax, stock.ymax, stock.zmax)).getBoundingSphere(new THREE.Sphere());
     const mat = new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: false, metalness: 0.25, roughness: 0.55, side: THREE.DoubleSide });
     this.mesh = new THREE.Mesh(geo, mat);
     // side skirt so the block reads as a solid
     this.skirt = this.makeSkirt();
     this.group = new THREE.Group();
     this.group.add(this.mesh, this.skirt);
-    this.dirty = true;
+    this.dirty = true; this.dirtyRect = null;
+    this.markAllDirty();
     this.sync();
   }
+
+  markAllDirty() { this.dirty = true; this.dirtyRect = { i0: 0, i1: this.nx - 1, j0: 0, j1: this.ny - 1 }; }
 
   makeSkirt() {
     const s = this.stock;
@@ -42,8 +51,8 @@ export class StockSim {
   }
 
   // remember the current stock as the starting point for rewinds
-  snapshot() { this.base = this.h.slice(); this.dirty = true; }
-  reset() { if (this.base) this.h.set(this.base); else this.h.fill(this.stock.zmax); this.owner.fill(-1); this.dirty = true; this.sync(); }
+  snapshot() { this.base = this.h.slice(); this.markAllDirty(); }
+  reset() { if (this.base) this.h.set(this.base); else this.h.fill(this.stock.zmax); this.owner.fill(-1); this.markAllDirty(); this.sync(this.lastPartHeight); }
   heightAt(x, y) {
     const i = Math.round((x - this.stock.xmin) / this.rx), j = Math.round((y - this.stock.ymin) / this.ry);
     if (i < 0 || j < 0 || i >= this.nx || j >= this.ny) return -Infinity;
@@ -64,15 +73,24 @@ export class StockSim {
     const i0 = Math.max(0, Math.ceil((x - R - s.xmin) / rx)), i1 = Math.min(nx - 1, Math.floor((x + R - s.xmin) / rx));
     const j0 = Math.max(0, Math.ceil((y - R - s.ymin) / ry)), j1 = Math.min(ny - 1, Math.floor((y + R - s.ymin) / ry));
     const R2 = R * R;
+    let ci0 = nx, ci1 = -1, cj0 = ny, cj1 = -1;
     for (let j = j0; j <= j1; j++) {
       const dy = s.ymin + j * ry - y, dy2 = dy * dy, row = j * nx;
       for (let i = i0; i <= i1; i++) {
         const dx = s.xmin + i * rx - x, d2 = dx * dx + dy2;
         if (d2 > R2) continue;
         const zz = z + prof(Math.sqrt(d2)), idx = row + i;
-        if (zz < h[idx]) { h[idx] = zz; this.dirty = true; this.owner[idx] = this.cur; }
+        if (zz < h[idx]) {
+          h[idx] = zz; this.owner[idx] = this.cur;
+          if (i < ci0) ci0 = i; if (i > ci1) ci1 = i; if (j < cj0) cj0 = j; if (j > cj1) cj1 = j;
+        }
       }
     }
+    if (ci1 < 0) return;
+    this.dirty = true;
+    const d = this.dirtyRect;
+    if (!d) this.dirtyRect = { i0: ci0, i1: ci1, j0: cj0, j1: cj1 };
+    else { if (ci0 < d.i0) d.i0 = ci0; if (ci1 > d.i1) d.i1 = ci1; if (cj0 < d.j0) d.j0 = cj0; if (cj1 > d.j1) d.j1 = cj1; }
   }
 
   segment(a, b) {
@@ -84,24 +102,45 @@ export class StockSim {
     }
   }
 
+  // Refresh positions, colours and normals for the dirty rectangle (+1 cell border) only.
   sync(partHeight) {
-    if (!this.dirty) return;
-    const { pos, colors, h, map, stock } = this;
+    if (partHeight) this.lastPartHeight = partHeight;
+    if (!this.dirty || !this.dirtyRect) return;
+    const { pos, colors, normals, h, map, stock, nx, ny, rx, ry } = this;
+    const d = this.dirtyRect;
+    const i0 = Math.max(0, d.i0 - 1), i1 = Math.min(nx - 1, d.i1 + 1);
+    const j0 = Math.max(0, d.j0 - 1), j1 = Math.min(ny - 1, d.j1 + 1);
     const top = stock.zmax, span = Math.max(1, stock.zmax - stock.zmin);
-    for (let k = 0; k < h.length; k++) {
-      const v = map[k];
-      pos.setZ(v, h[k]);
-      const cut = (top - h[k]) / span;
-      let r, g, b;
-      if (h[k] >= top - 1e-4) { r = 0.78; g = 0.6; b = 0.38; }          // untouched stock
-      else { r = 0.62 - cut * 0.25; g = 0.68 - cut * 0.2; b = 0.76 - cut * 0.1; }
-      if (partHeight && partHeight(k) - h[k] > 0.05) { r = 1; g = 0.15; b = 0.15; } // gouge
-      colors.setXYZ(v, r, g, b);
+    const P = pos.array, C = colors.array, N = normals.array;
+    const ix = 1 / (2 * rx), iy = 1 / (2 * ry);
+    for (let j = j0; j <= j1; j++) {
+      const jm = j > 0 ? j - 1 : 0, jp = j < ny - 1 ? j + 1 : ny - 1, sy = iy * (jp === jm ? 0 : 2 / (jp - jm));
+      for (let i = i0; i <= i1; i++) {
+        const k = j * nx + i, v = map[k] * 3, hk = h[k];
+        P[v + 2] = hk;
+        const cut = (top - hk) / span;
+        let r, g, b;
+        if (hk >= top - 1e-4) { r = 0.78; g = 0.6; b = 0.38; }          // untouched stock
+        else { r = 0.62 - cut * 0.25; g = 0.68 - cut * 0.2; b = 0.76 - cut * 0.1; }
+        if (partHeight && partHeight(k) - hk > 0.05) { r = 1; g = 0.15; b = 0.15; } // gouge
+        C[v] = r; C[v + 1] = g; C[v + 2] = b;
+        // central differences (one-sided at the edges); +y of the grid is +y in the world
+        const im = i > 0 ? i - 1 : 0, ip = i < nx - 1 ? i + 1 : nx - 1;
+        const gx = -(h[j * nx + ip] - h[j * nx + im]) * (ip === im ? 0 : ix * 2 / (ip - im));
+        const gy = -(h[jp * nx + i] - h[jm * nx + i]) * sy;
+        const inv = 1 / Math.sqrt(gx * gx + gy * gy + 1);
+        N[v] = gx * inv; N[v + 1] = gy * inv; N[v + 2] = inv;
+      }
     }
-    pos.needsUpdate = true; colors.needsUpdate = true;
-    this.geo.computeVertexNormals();
-    this.geo.computeBoundingSphere();
-    this.dirty = false;
+    // rows are contiguous in the PlaneGeometry: one range per attribute covering the spanned rows
+    const full = i0 === 0 && i1 === nx - 1 && j0 === 0 && j1 === ny - 1;
+    const r0 = ny - 1 - j1, r1 = ny - 1 - j0;
+    for (const a of [pos, colors, normals]) {
+      a.clearUpdateRanges();
+      if (!full) a.addUpdateRange(r0 * nx * 3, (r1 - r0 + 1) * nx * 3);
+      a.needsUpdate = true;
+    }
+    this.dirty = false; this.dirtyRect = null;
   }
 }
 
