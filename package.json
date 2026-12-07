@@ -1,6 +1,6 @@
 {
   "name": "datum-cam",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "AI-assisted CAM for CNC machines using Claude / ChatGPT subscriptions via their CLIs",
   "main": "electron/main.js",
   "scripts": {
