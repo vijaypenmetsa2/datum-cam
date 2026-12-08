@@ -10,6 +10,7 @@ import { aiStatus, askAI, streamAI, machinePrompt, machineDescribePrompt, planPr
 import { buildHeightmap, sample, NEG } from './cam/field.js';
 import { icon } from './icons.js';
 import * as store from './store.js';
+import * as nc from './ncsender.js';
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -26,7 +27,7 @@ const state = {
   provider: 'claude',
   machine: { name: 'Generic CNC router', units: 'mm', upAxis: 'Z', envelope: { min: [0, 0, 0], max: [800, 800, 100] }, tableZ: 0, placement: [50, 50], showModel: true, limits: { ...DEFAULT_LIMITS }, ai: null, modelName: null,
     rigidity: 'hobby', accel: { x: 500, y: 500, z: 200 }, junction: 0.01, timeFactor: 1 },
-  settings: { trimAir: true, safeMode: false, autoFix: true, deburr: false, fixtureClearance: 3, toolChange: 'pause', probe: { x: 0, y: 0, plate: 15, feed: 100, depth: 30 } },
+  settings: { trimAir: true, safeMode: false, autoFix: true, deburr: false, fixtureClearance: 3, toolChange: 'pause', probe: { x: 0, y: 0, plate: 15, feed: 100, depth: 30 }, ncsender: { enabled: false, host: 'localhost', port: 8090 } },
   cutLog: {},
   fixtures: [],
   part: null,
@@ -163,7 +164,7 @@ async function restore() {
     const old = JSON.parse(localStorage.getItem('aicam.v1') || 'null');   // single-project format from earlier versions
     const g = JSON.parse(localStorage.getItem('datum.global') || 'null') || old;
     if (g) for (const k of GLOBAL_KEYS) if (g[k] !== undefined) state[k] = k === 'machine' ? { ...state.machine, ...g[k], limits: { ...DEFAULT_LIMITS, ...g[k].limits }, accel: { ...state.machine.accel, ...(g[k].accel || {}) } }
-      : (k === 'models' || k === 'settings') ? { ...state[k], ...g[k], ...(k === 'settings' ? { probe: { ...state.settings.probe, ...(g[k].probe || {}) } } : {}) } : g[k];
+      : (k === 'models' || k === 'settings') ? { ...state[k], ...g[k], ...(k === 'settings' ? { probe: { ...state.settings.probe, ...(g[k].probe || {}) }, ncsender: { ...state.settings.ncsender, ...(g[k].ncsender || {}) } } : {}) } : g[k];
     const mf = await store.get('machineFile');
     if (mf) await loadMachineFile(new File([mf.blob], mf.name), { keepSettings: true, silent: true });
     let p = JSON.parse(localStorage.getItem('datum.projects') || 'null');
@@ -1311,7 +1312,7 @@ function openMachineDialog() {
       <div class="fields">${fieldsHtml([['maxFeedXY', 'Max feed XY', 'mm/min', l.maxFeedXY], ['maxFeedZ', 'Max feed Z', 'mm/min', l.maxFeedZ], ['rapid', 'Rapid rate', 'mm/min', l.rapid], ['minRPM', 'Min spindle', 'rpm', l.minRPM], ['maxRPM', 'Max spindle', 'rpm', l.maxRPM], ['maxDOC', 'Max depth of cut', 'mm', l.maxDOC], ['maxDOCxD', 'Max depth of cut', '×D', l.maxDOCxD], ['maxWOC', 'Max width of cut', 'mm', l.maxWOC], ['maxSlotDepth', 'Max full-width slot depth', 'mm', l.maxSlotDepth], ['maxSlotDepthxD', 'Max slot depth', '×D', l.maxSlotDepthxD], ['maxToolDiameter', 'Max tool diameter', 'mm', l.maxToolDiameter]])}
         <label>Controller</label><select data-k="controller">${Object.entries(POSTS).map(([k, p]) => `<option value="${k}" ${k === l.controller ? 'selected' : ''}>${p.name}</option>`).join('')}</select></div>
     </div></div>`,
-    foot: `<button id="mFit">${icon('fit', 15)}View machine</button><span style="flex:1"></span><button id="mCancel">Cancel</button><button class="primary" id="mSave">Save machine</button>`,
+    foot: `<button id="mFit">${icon('fit', 15)}View machine</button><button id="mFromMachine" title="Read the limits and travel straight from your controller through ncSender">${icon('machine', 15)}Get settings from machine</button><span style="flex:1"></span><button id="mCancel">Cancel</button><button class="primary" id="mSave">Save machine</button>`,
   });
   const drop = dlg.querySelector('#mDrop');
   const pickFile = async f => { readForm(); await loadMachineFile(f, { keepSettings: !!m.ai }); closeModal(); openMachineDialog(); viewer.fitMachine(); };
@@ -1323,6 +1324,7 @@ function openMachineDialog() {
   dlg.querySelector('#mUp').onchange = e => { m.upAxis = e.target.value; buildMachineObject(); refreshScene(); viewer.fitMachine(); };
   dlg.querySelector('#mFit').onclick = () => { state.view.machine = true; refreshScene(); viewer.fitMachine(); };
   dlg.querySelector('#mCancel').onclick = closeModal;
+  dlg.querySelector('#mFromMachine').onclick = () => { readForm(); ncGetMachineSettings(() => openMachineDialog()); };
   const rm = dlg.querySelector('#mRemove');
   if (rm) rm.onclick = async () => { readForm(); machineRaw = null; m.modelName = null; buildMachineObject(); await store.del('machineFile'); refreshScene(); closeModal(); openMachineDialog(); };
   const readForm = () => {
@@ -1772,7 +1774,7 @@ function openPostDialog() {
       <h5>OPERATIONS</h5>${ready.map(o => `<label class="chk" style="padding:3px 0"><input type="checkbox" data-op="${o.id}" checked /> ${esc(o.name)} <span style="color:var(--dim)">(${esc(toolLabel(toolById(o.toolId)))}${o.status !== 'ok' ? ', will be generated' : ''})</span></label>`).join('')}
       <h5>CHECK BEFORE SAVING</h5><div id="pCheck" class="box"><span class="muted-p">Runs when you preview or save.</span></div>
       </div><div><h5>PREVIEW</h5><pre class="code" id="pPrev">Click "Preview" to post…</pre></div></div>`,
-    foot: `<button id="pCancel">Close</button><button id="pList">${icon('tools', 15)}Tool-change checklist</button><button id="pPreview">${icon('post', 15)}Preview</button><button class="primary" id="pSave">${icon('download', 15)}Post &amp; save</button>`,
+    foot: `<button id="pCancel">Close</button><button id="pList">${icon('tools', 15)}Tool-change checklist</button><button id="pPreview">${icon('post', 15)}Preview</button><button class="primary" id="pSave">${icon('download', 15)}Post &amp; save</button><button id="pSend" ${st.ncsender?.enabled ? '' : 'disabled'} title="${st.ncsender?.enabled ? 'Load this program into ncSender (it will not start)' : 'Turn on ncSender in Settings first'}">${icon('machine', 15)}Send to ncSender</button>`,
   });
   const read = () => {
     p.post = dlg.querySelector('#pPost').value; p.units = dlg.querySelector('#pUnits').value;
@@ -1801,28 +1803,42 @@ function openPostDialog() {
     dlg.querySelector('#pPrev').textContent = lines.slice(0, 400).join('\n') + (lines.length > 400 ? `\n… (${lines.length.toLocaleString()} lines total)` : '');
     showCheck(code);
   };
-  dlg.querySelector('#pSave').onclick = async () => {
-    const entries = await entriesFor();
-    if (!entries.length) return toast('Nothing to save', 'warn');
-    const ext = { fanuc: 'nc', haas: 'nc', mach: 'tap', linuxcnc: 'ngc', grbl: 'nc', grblHAL: 'nc', uccnc: 'tap', marlin: 'gcode' }[p.post] || 'nc';
+  const ext = () => ({ fanuc: 'nc', haas: 'nc', mach: 'tap', linuxcnc: 'ngc', grbl: 'nc', grblHAL: 'nc', uccnc: 'tap', marlin: 'gcode' }[p.post] || 'nc');
+  // The files to write: one, or one per tool in "one file per tool" mode.
+  const buildOutput = entries => {
+    const e = ext();
     const base = (p.programName || 'program').replace(/[^\w.-]+/g, '_');
-    const full = postProcess(entries, opts());
-    const issues = showCheck(full);
-    if (issues.some(i => i[0] === 'bad') && !(await confirmDialog('The G-code check found problems', issues.filter(i => i[0] === 'bad').map(i => '• ' + i[1]).join('\n') + '\n\nSave anyway?', 'Save anyway'))) return;
+    if (st.toolChange !== 'split') return [{ name: `${base}.${e}`, code: postProcess(entries, opts()) }];
+    // one file per tool, numbered in the order to run them
+    const groups = [];
+    for (const en of entries) { const g = groups[groups.length - 1]; if (g && g.tool.number === en.tool.number) g.list.push(en); else groups.push({ tool: en.tool, list: [en] }); }
+    return groups.map((g, i) => ({ name: `${base}_${String(i + 1).padStart(2, '0')}_T${g.tool.number}_${(g.tool.name || g.tool.type).replace(/[^\w.-]+/g, '_')}.${e}`, code: postProcess(g.list, opts()) }));
+  };
+  // Shared by Save and Send: build, check, and ask before going ahead if the check found problems.
+  const prepare = async (okLabel) => {
+    const entries = await entriesFor();
+    if (!entries.length) { toast('Nothing to save', 'warn'); return null; }
+    const issues = showCheck(postProcess(entries, opts()));
+    if (issues.some(i => i[0] === 'bad') && !(await confirmDialog('The G-code check found problems', issues.filter(i => i[0] === 'bad').map(i => '• ' + i[1]).join('\n') + `\n\n${okLabel}?`, okLabel))) return null;
+    return { entries, files: buildOutput(entries) };
+  };
+  dlg.querySelector('#pSave').onclick = async () => {
+    const r = await prepare('Save anyway');
+    if (!r) return;
     if (st.toolChange === 'split') {
-      // one file per tool, numbered in the order to run them
-      const groups = [];
-      for (const e of entries) { const g = groups[groups.length - 1]; if (g && g.tool.number === e.tool.number) g.list.push(e); else groups.push({ tool: e.tool, list: [e] }); }
-      groups.forEach((g, i) => {
-        const code = postProcess(g.list, opts());
-        setTimeout(() => downloadBlob(new Blob([code], { type: 'text/plain' }), `${base}_${String(i + 1).padStart(2, '0')}_T${g.tool.number}_${(g.tool.name || g.tool.type).replace(/[^\w.-]+/g, '_')}.${ext}`), i * 400);
-      });
-      toast(`Saving ${groups.length} files — one per tool change, numbered in run order`, 'ok');
-      showToolChecklist(entries);
+      r.files.forEach((f, i) => setTimeout(() => downloadBlob(new Blob([f.code], { type: 'text/plain' }), f.name), i * 400));
+      toast(`Saving ${r.files.length} files — one per tool change, numbered in run order`, 'ok');
+      showToolChecklist(r.entries);
     } else {
-      downloadBlob(new Blob([full], { type: 'text/plain' }), `${base}.${ext}`);
-      toast(`Saved ${base}.${ext} (${full.split('\n').length.toLocaleString()} lines)`, 'ok');
+      downloadBlob(new Blob([r.files[0].code], { type: 'text/plain' }), r.files[0].name);
+      toast(`Saved ${r.files[0].name} (${r.files[0].code.split('\n').length.toLocaleString()} lines)`, 'ok');
     }
+  };
+  dlg.querySelector('#pSend').onclick = async () => {
+    const r = await prepare('Send anyway');
+    if (!r) return;
+    if (r.files.length === 1) await ncSendFile(r.files[0]);
+    else ncSendPicker(r.files, () => openPostDialog());
   };
 }
 
@@ -2055,6 +2071,121 @@ function ensureTool(spec) {
   return nt;
 }
 
+// ------------------------------------------------------------------ ncSender integration
+const ncCfg = () => state.settings.ncsender;
+async function ncCall(path, { params = {}, body = null, host = true } = {}) {
+  const c = ncCfg();
+  try {
+    let r;
+    if (body) r = await fetch(`/api/ncsender/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ host: c.host, port: c.port, ...body }) });
+    else r = await fetch(`/api/ncsender/${path}?${new URLSearchParams({ ...(host ? { host: c.host, port: c.port } : {}), ...params })}`);
+    return await r.json();
+  } catch { return { ok: false, error: 'Datum CAM could not reach ncSender. Check that it is running and the address is right.' }; }
+}
+const ncDescribe = r => {
+  if (!r.ok) return { cls: 'bad', dot: 'bad', text: r.error || 'Could not reach ncSender.' };
+  const st = r.status || {};
+  if (st.connected) return { cls: 'ok', dot: 'ok', text: `Connected — machine is ${st.status || 'ready'}` };
+  return { cls: 'warn', dot: 'warn', text: 'ncSender is running, but it is not connected to your machine.' };
+};
+let ncTimer = null;
+async function ncPoll() {
+  clearTimeout(ncTimer);
+  const c = ncCfg(), pill = $('#ncPill');
+  pill.classList.toggle('hidden', !c.enabled);
+  if (!c.enabled) return;
+  const d = ncDescribe(await ncCall('status'));
+  if (!ncCfg().enabled) return;
+  $('#dotNc').className = 'dot ' + d.dot;
+  pill.title = `ncSender (${c.host}:${c.port}): ${d.text} — click for settings`;
+  ncTimer = setTimeout(ncPoll, 10000);
+}
+$('#ncPill').onclick = () => openSettings('ncSender');
+
+// Send one finished program to ncSender (loads it only; never starts it).
+async function ncSendFile(f) {
+  const r = await ncCall('load', { body: { content: f.code, filename: f.name } });
+  if (r.ok) toast('Loaded in ncSender — not started. Check it there and press Start when ready.', 'ok');
+  else toast('Could not send to ncSender: ' + (r.error || 'unknown problem'), 'err');
+  return !!r.ok;
+}
+function ncSendPicker(files, back) {
+  const dlg = modal({
+    title: 'Send to ncSender', iconName: 'machine', narrow: true,
+    body: `<p class="muted-p">Each tool has its own file. ncSender holds one program at a time, so send them one at a time, in this order.</p>${files.map((f, i) => `<div class="plan-op"><div style="flex:1">${i + 1}. ${esc(f.name)}<small>${f.code.split('\n').length.toLocaleString()} lines</small></div><button data-send="${i}">Send</button></div>`).join('')}`,
+    foot: '<button id="nsBack">Back</button><button class="primary" id="nsDone">Done</button>',
+  });
+  dlg.querySelectorAll('[data-send]').forEach(b => b.onclick = async () => {
+    b.disabled = true; b.innerHTML = '<span class="spinner"></span>Sending…';
+    const ok = await ncSendFile(files[+b.dataset.send]);
+    b.disabled = false; b.textContent = ok ? 'Sent ✓ (send again)' : 'Try again';
+  });
+  dlg.querySelector('#nsBack').onclick = back;
+  dlg.querySelector('#nsDone').onclick = closeModal;
+}
+
+// Read settings from the controller and let the user pick which ones to take.
+async function ncGetMachineSettings(back) {
+  busy('Reading settings from your machine through ncSender');
+  let r;
+  try { r = await ncCall('firmware', { params: { refresh: 1 } }); } finally { busy(null); }
+  if (!r.ok) return toast('Could not read the machine: ' + (r.error || 'ncSender did not answer'), 'err');
+  let fw, proposed, diff;
+  try {
+    fw = nc.parseFirmware(r.firmware);
+    proposed = nc.mapToMachine(fw, state.machine);
+    diff = nc.diffMachine(state.machine, proposed);
+  } catch (e) { return toast('ncSender sent settings Datum CAM could not understand: ' + e.message, 'err'); }
+  const info = proposed.info || {};
+  const fmt = (v, u) => v == null ? '—' : `${v}${u ? ' ' + u : ''}`;
+  const lines = [
+    fw.board ? `Controller board: ${fw.board}${fw.version ? ' (' + fw.version + ')' : ''}` : '',
+    info.homing != null ? `Homing is ${info.homing ? 'on' : 'off'} on the machine.` : '',
+    info.inchReports != null ? `The machine reports positions in ${info.inchReports ? 'inches' : 'millimetres'}.` : '',
+    info.toolChange?.description ? `Tool changes: ${info.toolChange.description}` : '',
+  ].filter(Boolean);
+  const dlg = modal({
+    title: 'Settings from your machine', iconName: 'machine',
+    body: `${lines.map(l => `<p class="muted-p" style="margin:2px 0">${esc(l)}</p>`).join('')}
+      ${diff.length ? `<table class="grid nc-diff" style="margin-top:8px"><tr><th></th><th>Setting</th><th>Now in Datum CAM</th><th>From machine</th></tr>${diff.map((d, i) => `<tr><td><input type="checkbox" data-nck="${i}" checked /></td><td>${esc(d.label)}</td><td>${esc(fmt(d.from, d.unit))}</td><td><b>${esc(fmt(d.to, d.unit))}</b></td></tr>`).join('')}</table>`
+        : '<p class="ok-txt" style="margin-top:10px">Your settings already match the machine.</p>'}`,
+    foot: `<button id="ncCancel">${diff.length ? 'Cancel' : 'Back'}</button>${diff.length ? '<button class="primary" id="ncApply">Apply selected</button>' : ''}`,
+  });
+  dlg.querySelector('#ncCancel').onclick = back;
+  dlg.querySelector('#mClose').onclick = back;
+  const ap = dlg.querySelector('#ncApply');
+  if (ap) ap.onclick = () => {
+    const keys = [...dlg.querySelectorAll('[data-nck]')].filter(c => c.checked).map(c => diff[+c.dataset.nck].key);
+    if (!keys.length) return toast('Tick at least one setting to apply', 'warn');
+    const before = state.machine.limits.controller;
+    state.machine = nc.applyMachine(state.machine, proposed, keys);
+    const c = state.machine.limits?.controller;
+    if (c && c !== before) state.post.post = c;
+    for (const op of state.ops) if (op.moves) op.status = 'pending';
+    persistSoon(); refreshScene(); renderTree(); renderProps(); updateTotals();
+    toast('Machine settings updated from your controller.', 'ok');
+    back();
+  };
+}
+
+// Compare ncSender's tool table with Datum CAM's tool library (read-only).
+async function ncCompareTools(out) {
+  out.innerHTML = '<span class="spinner"></span> Asking ncSender for its tool list…';
+  const r = await ncCall('tools');
+  if (!r.ok) { out.innerHTML = `<div class="nc-msg bad-txt">${esc(r.error || 'Could not reach ncSender.')}</div>`; return; }
+  const raw = r.tools;
+  const list = (Array.isArray(raw) ? raw : Array.isArray(raw?.tools) ? raw.tools : []).filter(t => t && typeof t === 'object');
+  if (!list.length) { out.innerHTML = '<div class="nc-msg warn-txt">ncSender didn’t return a tool list.</div>'; return; }
+  const rows = list.map(t => {
+    const num = t.number ?? t.id ?? t.toolNumber, dia = Number(t.diameter ?? t.dia);
+    const mine = state.tools.find(x => Number(x.number) === Number(num));
+    const hasDia = Number.isFinite(dia) && dia > 0;
+    const amber = !mine || (hasDia && Math.abs(mine.diameter - dia) > 0.01);
+    return `<tr class="${amber ? 'amber' : ''}"><td>T${esc(num ?? '?')}</td><td>${esc(t.name || '')}</td><td>${hasDia ? dia + ' mm' : '—'}</td><td>${mine ? esc(mine.diameter + ' mm') : 'Not in Datum CAM'}</td></tr>`;
+  }).join('');
+  out.innerHTML = `<table class="grid nc-diff"><tr><th>Tool</th><th>Name in ncSender</th><th>ncSender diameter</th><th>Datum CAM diameter</th></tr>${rows}</table><p class="muted-p">Highlighted rows differ or are missing. This is just a check — nothing is changed.</p>`;
+}
+
 // ------------------------------------------------------------------ settings page
 function openSettings(section) {
   const s = state.settings, m = state.machine, p = state.post;
@@ -2065,7 +2196,7 @@ function openSettings(section) {
   const dlg = modal({
     title: 'Settings', iconName: 'gear',
     body: `<div class="settings">
-      <nav class="set-nav">${['General', 'Machine & run time', 'Feeds & speeds', 'G-code & tool changes', 'Tools & data', 'Keyboard'].map(x => `<a data-sec="${x}">${x}</a>`).join('')}</nav>
+      <nav class="set-nav">${['General', 'Machine & run time', 'ncSender', 'Feeds & speeds', 'G-code & tool changes', 'Tools & data', 'Keyboard'].map(x => `<a data-sec="${x}">${x}</a>`).join('')}</nav>
       <div class="set-body">
       <section id="sec-General"><h5>GENERAL</h5><div class="fields">
         <label>Appearance</label><select data-s="theme">${opt('auto', state.theme, 'Follow Windows')}${opt('light', state.theme, 'Light')}${opt('dark', state.theme, 'Dark')}</select>
@@ -2087,6 +2218,16 @@ function openSettings(section) {
       <div class="box"><h4>CALIBRATE RUN TIMES FROM A REAL JOB</h4>
         <p class="muted-p">This project is estimated at <b>${fmtTime(est.seconds)}</b>${m.timeFactor && m.timeFactor !== 1 ? ` (calibration ×${m.timeFactor.toFixed(2)})` : ''}. If you ran it, type how long it really took:</p>
         <div style="display:flex;gap:6px"><input id="realTime" placeholder="mm:ss" style="width:110px" /><button id="calib">Calibrate</button><button id="calibReset">Reset</button></div></div></section>
+
+      <section id="sec-ncSender"><h5>NCSENDER</h5><div class="fields">
+        <label>Connect to ncSender<small>Lets you send programs straight to your machine</small></label><input type="checkbox" id="ncOn" ${s.ncsender.enabled ? 'checked' : ''} />
+        <label>Find ncSender</label><button id="ncFind">Find ncSender</button>
+        <label>Address of the computer<small>Use localhost if ncSender runs on this computer</small></label><input id="ncHost" value="${esc(s.ncsender.host)}" />
+        <label>Port</label><input id="ncPort" value="${esc(s.ncsender.port)}" style="width:100px" />
+      </div><div id="ncFound" class="nc-found"></div>
+      <div class="btn-row" style="margin-top:8px"><button id="ncTest">Test connection</button><button id="ncGet">Get settings from machine</button><button id="ncTools">Compare tool table</button></div>
+      <div id="ncOut" class="nc-msg"></div>
+      <p class="muted-p">ncSender must be running. If it’s on another computer, both must be on the same network.</p></section>
 
       <section id="sec-Feeds & speeds"><h5>FEEDS &amp; SPEEDS</h5><div class="fields">
         <label>Safe first cut<small>Gentler feeds and depths — use for a new material, machine or bit</small></label><input type="checkbox" data-s="safeMode" ${s.safeMode ? 'checked' : ''} />
@@ -2132,6 +2273,37 @@ function openSettings(section) {
   dlg.querySelectorAll('[data-p]').forEach(el => el.onchange = () => { p[el.dataset.p] = el.dataset.p === 'spindleDelay' ? Number(el.value) : el.value; save(); });
   dlg.querySelectorAll('[data-probe]').forEach(el => el.onchange = () => { s.probe[el.dataset.probe] = Number(el.value); save(); });
   dlg.querySelectorAll('[data-dellog]').forEach(b => b.onclick = () => { delete state.cutLog[b.dataset.dellog]; save(); openSettings('Feeds & speeds'); });
+  const ncApplyCfg = () => {
+    const c = s.ncsender;
+    c.enabled = dlg.querySelector('#ncOn').checked;
+    c.host = dlg.querySelector('#ncHost').value.trim() || 'localhost';
+    c.port = Number(dlg.querySelector('#ncPort').value) || 8090;
+    persistSoon(); ncPoll();
+  };
+  ['#ncOn', '#ncHost', '#ncPort'].forEach(id => dlg.querySelector(id).onchange = ncApplyCfg);
+  dlg.querySelector('#ncFind').onclick = async () => {
+    const box = dlg.querySelector('#ncFound'), btn = dlg.querySelector('#ncFind');
+    btn.disabled = true; box.innerHTML = '<p class="muted-p"><span class="spinner"></span> Looking for ncSender… this can take about 10 seconds.</p>';
+    const r = await ncCall('discover', { host: false });
+    btn.disabled = false;
+    const found = r.ok ? (r.found || []) : [];
+    if (!found.length) { box.innerHTML = '<p class="warn-txt">Couldn’t find ncSender on this computer or your network. Make sure it’s running, or type the address of the computer it runs on below.</p>'; return; }
+    box.innerHTML = '<p class="muted-p">Found — click one to use it:</p>' + found.map((f, i) => `<button data-nf="${i}">${esc(f.label || f.host)} — ${esc(f.host)}:${esc(f.port)}</button>`).join('');
+    box.querySelectorAll('[data-nf]').forEach(b => b.onclick = () => {
+      const f = found[+b.dataset.nf];
+      dlg.querySelector('#ncHost').value = f.host; dlg.querySelector('#ncPort').value = f.port; dlg.querySelector('#ncOn').checked = true;
+      ncApplyCfg(); box.innerHTML = `<p class="ok-txt">Using ${esc(f.host)}:${esc(f.port)}.</p>`;
+    });
+  };
+  dlg.querySelector('#ncTest').onclick = async () => {
+    ncApplyCfg();
+    const out = dlg.querySelector('#ncOut');
+    out.innerHTML = '<span class="spinner"></span> Testing…';
+    const d = ncDescribe(await ncCall('status'));
+    out.innerHTML = `<span class="${d.cls}-txt">${d.cls === 'ok' ? '● ' : ''}${esc(d.text)}</span>`;
+  };
+  dlg.querySelector('#ncGet').onclick = () => { ncApplyCfg(); ncGetMachineSettings(() => openSettings('ncSender')); };
+  dlg.querySelector('#ncTools').onclick = () => { ncApplyCfg(); ncCompareTools(dlg.querySelector('#ncOut')); };
   dlg.querySelector('#setMachine').onclick = () => { closeModal(); openMachineDialog(); };
   dlg.querySelector('#setTools').onclick = () => { closeModal(); openToolDialog(); };
   dlg.querySelector('#calib').onclick = () => {
@@ -2858,3 +3030,4 @@ applyTheme();
 setProvider(state.provider);
 loadModels();
 checkAI();
+ncPoll();

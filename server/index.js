@@ -5,6 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { ask, status, extractJson, usage } from './ai.js';
+import ncsender from './ncsender.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const app = express();
@@ -16,6 +17,7 @@ app.use('/api', (req, res, next) => {
   next();
 });
 app.use(express.json({ limit: '80mb' }));
+app.use('/api/ncsender', ncsender);
 
 app.use('/', express.static(path.join(root, 'public')));
 // packaged app: Three.js addons are copied to vendor/three-addons (see scripts/prepare-dist.mjs)
