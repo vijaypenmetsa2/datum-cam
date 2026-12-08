@@ -35,11 +35,11 @@ export function resolveParams(type, p, tool, m) {
   const q = { ...p };
   const num = v => (v === '' || v === null || v === undefined || v === 'auto' || Number.isNaN(Number(v))) ? null : Number(v);
   const autoSO = { face: 0.7, adaptive2d: 0.15, adaptive: 0.15, pocket2d: 0.45, pocket: 0.45, circular: 0.4, flat: 0.5, horizontal: 0.4, contour2d: 0.2 }[type] ?? (tool.type === 'ball' ? 0.08 : 0.1);
-  const autoSD = { face: 1, adaptive2d: 1.5, adaptive: 1.5, pocket2d: 0.5, pocket: 0.5, circular: 0.5, contour2d: 0.5, slot: 0.3, trace: 1, engrave: 1 }[type] ?? 0.08;
+  const autoSD = { face: 1, adaptive2d: 1.5, adaptive: 1.5, pocket2d: 0.5, pocket: 0.5, circular: 0.5, bore: 0.25, contour2d: 0.5, slot: 0.3, trace: 1, engrave: 1 }[type] ?? 0.08;
   // machine stiffness and "safe first cut" scale the automatic values (never the user's own numbers)
   const stiff = { light: 0.5, hobby: 0.75, rigid: 1, mill: 1.25 }[m.rigidity] ?? 1;
   const safe = m.safeMode ? 0.6 : 1;
-  const rough = ['adaptive', 'adaptive2d', 'pocket', 'pocket2d', 'face', 'contour2d', 'slot', 'circular'].includes(type);
+  const rough = ['adaptive', 'adaptive2d', 'pocket', 'pocket2d', 'face', 'contour2d', 'slot', 'circular', 'bore'].includes(type);
   q.stepover = num(p.stepover) ?? D * autoSO * (rough ? Math.sqrt(stiff) * safe : 1);
   q.stepdown = num(p.stepdown) ?? D * autoSD * (rough ? stiff * safe : 1);
   q.restOnly = !!p.restOnly;
@@ -49,12 +49,16 @@ export function resolveParams(type, p, tool, m) {
   const maxSlot = Math.min(m.maxSlotDepth ?? Infinity, (m.maxSlotDepthxD ?? Infinity) * D);
   if (!FINISH3D.has(type)) {
     if (q.stepdown > maxDOC) { warn.push(`Stepdown ${q.stepdown.toFixed(2)} → ${maxDOC.toFixed(2)} mm (machine max depth of cut)`); q.stepdown = maxDOC; }
+    if (type === 'contour2d') { q._stepNoSlot = q.stepdown; q._slotCapped = q.stepdown > maxSlot; q._slotWarn = `Stepdown ${q.stepdown.toFixed(2)} → ${maxSlot.toFixed(2)} mm (machine max slotting depth)`; }
     if (SLOTTING.has(type) && q.stepdown > maxSlot) { warn.push(`Stepdown ${q.stepdown.toFixed(2)} → ${maxSlot.toFixed(2)} mm (machine max slotting depth)`); q.stepdown = maxSlot; }
     if (q.stepover > maxWOC) { warn.push(`Stepover ${q.stepover.toFixed(2)} → ${maxWOC.toFixed(2)} mm (machine max width of cut)`); q.stepover = maxWOC; }
   }
   if (q.stepover > D) q.stepover = D * 0.95;
   q.stepover = Math.max(q.stepover, 0.01);
   q.stepdown = Math.max(q.stepdown, 0.01);
+  // deepest cut one pass may take: machine depth limits, and never more than the cutting flutes (0.5 mm spare)
+  q._maxDOC = Math.min(maxDOC, tool.fluteLength > 0 ? tool.fluteLength - 0.5 : Infinity);
+  q.springPasses = Math.max(0, Math.round(num(p.springPasses) ?? ({ contour2d: 1, contour: 1, bore: 1, pocket2d: 1 }[type] ?? 0)));
   q.stayDown = num(p.stayDown) ?? q.stepover * 2.2;
   q.radialLeave = num(p.radialLeave) ?? 0;
   q.axialLeave = num(p.axialLeave) ?? 0;
@@ -72,6 +76,49 @@ function levelsFrom(top, bottom, step) {
   const out = [];
   for (let i = 1; i <= n; i++) out.push(top - (top - bottom) * i / n);
   return out;
+}
+
+// Spring pass: repeat a closed loop n more times inside the same pass (no lift, stays on the same path).
+function springCopy(pass, n) {
+  if (!n || !pass.closed || pass.pts.length < 3) return pass;
+  let pts = pass.pts;
+  for (let k = 0; k < n; k++) pts = pts.concat(pass.pts);
+  return { ...pass, pts, spring: true };
+}
+
+// Does the final contour cut with material right beside the tool (a real slot)? ctx.remain = rest-stock grid.
+function contourSlots(ctx, loops, bottom) {
+  const { q, tool } = ctx;
+  if (!ctx.remain) return true; // unknown: assume the worst
+  const off = 1.5 * tool.diameter;
+  let n = 0, any = false;
+  for (const lp of loops) {
+    const N = lp.length;
+    if (N < 3) continue;
+    const m = Math.min(N, 12);
+    for (let s = 0; s < m; s++) {
+      const i = Math.floor(s * N / m), a = lp[i], b = lp[(i + 1) % N];
+      const dx = b[0] - a[0], dy = b[1] - a[1], L = Math.hypot(dx, dy);
+      if (L < 1e-9) continue;
+      const nx = -dy / L, ny = dx / L;
+      const cand = [[a[0] + nx * off, a[1] + ny * off], [a[0] - nx * off, a[1] - ny * off]];
+      // the outside is the side with less part height
+      const hp = cand.map(c => ctx.H ? sample(ctx.H, c[0], c[1]) : NEG);
+      const outs = hp[0] === hp[1] ? cand : [hp[0] < hp[1] ? cand[0] : cand[1]];
+      for (const c of outs) { n++; if (sample(ctx.remain, c[0], c[1]) > bottom + 0.5) any = true; }
+    }
+  }
+  return !n || any;
+}
+
+// Stepdown for the 2D contour: the slotting cap only applies where the tool really slots.
+function contourStep(ctx, loops, bottom) {
+  const { q } = ctx;
+  if (!q._slotCapped || !ctx.remain) return q.stepdown;
+  if (contourSlots(ctx, loops, bottom)) return q.stepdown;
+  const i = ctx.warn.indexOf(q._slotWarn);
+  if (i >= 0) ctx.warn.splice(i, 1);
+  return q._stepNoSlot;
 }
 
 const inRect = (r, x, y, e = 0) => x >= r.xmin - e && x <= r.xmax + e && y >= r.ymin - e && y <= r.ymax + e;
@@ -310,18 +357,19 @@ function contour2dExact(ctx) {
     loopsByOff.push(exactLoops(ctx, bottom + 1e-3, R + q.radialLeave + i * q.stepover, q.side === 'outer only').map(l => orientExact(l.pts, climb)));
   }
   const onion = Math.max(0, Number(q.onionSkin) || 0);
-  const levels = levelsFrom(top, bottom + q.axialLeave + onion, q.stepdown);
+  const levels = levelsFrom(top, bottom + q.axialLeave + onion, contourStep(ctx, loopsByOff[loopsByOff.length - 1], bottom));
   if (onion > 0 && q.finalThrough) levels.push(bottom + q.axialLeave);
   const tabTop = bottom + (Number(q.tabHeight) || 0);
   const tabW = (Number(q.tabWidth) || 6) + 2 * R;
   const picked = q.tabMode === 'picked' ? (q.tabPoints || []).map(p => [+p[0], +p[1]]) : null;
   const passes = [];
   let zPrev = top;
-  for (const z of levels) {
-    for (const loops of loopsByOff) for (const lp of loops) {
+  for (const [li, z] of levels.entries()) {
+    for (const [oi, loops] of loopsByOff.entries()) for (const lp of loops) {
       let pts = with3(lp, z);
       if (q.tabs && z < tabTop) pts = applyTabs(pts, Number(q.tabCount) || 4, tabW, tabTop, 0.1, picked, ctx.fixtures, R);
-      passes.push({ pts, closed: true, entry: 'ramp', zTop: zPrev });
+      const pass = { pts, closed: true, entry: 'ramp', zTop: zPrev };
+      passes.push(li === levels.length - 1 && oi === loopsByOff.length - 1 ? springCopy(pass, q.springPasses) : pass);
     }
     zPrev = z;
   }
@@ -348,18 +396,19 @@ function contour2dGrid(ctx) {
   }));
   // onion skin: stop a thin layer above the bottom so parts stay attached; optional final pass removes it
   const onion = Math.max(0, Number(q.onionSkin) || 0);
-  const levels = levelsFrom(top, bottom + q.axialLeave + onion, q.stepdown);
+  const levels = levelsFrom(top, bottom + q.axialLeave + onion, contourStep(ctx, loopsByOff[loopsByOff.length - 1], bottom));
   if (onion > 0 && q.finalThrough) levels.push(bottom + q.axialLeave);
   const tabTop = bottom + (Number(q.tabHeight) || 0);
   const tabW = (Number(q.tabWidth) || 6) + 2 * R;
   const picked = q.tabMode === 'picked' ? (q.tabPoints || []).map(p => [+p[0], +p[1]]) : null;
   const passes = [];
   let zPrev = top;
-  for (const z of levels) {
-    for (const loops of loopsByOff) for (const lp of loops) {
+  for (const [li, z] of levels.entries()) {
+    for (const [oi, loops] of loopsByOff.entries()) for (const lp of loops) {
       let pts = with3(lp, z);
       if (q.tabs && z < tabTop) pts = applyTabs(pts, Number(q.tabCount) || 4, tabW, tabTop, g.res * 0.5, picked, ctx.fixtures, R);
-      passes.push({ pts, closed: true, entry: 'ramp', zTop: zPrev });
+      const pass = { pts, closed: true, entry: 'ramp', zTop: zPrev };
+      passes.push(li === levels.length - 1 && oi === loopsByOff.length - 1 ? springCopy(pass, q.springPasses) : pass);
     }
     zPrev = z;
   }
@@ -615,7 +664,7 @@ function bore(ctx) {
   const { tool, q, stock } = ctx;
   const R = tool.diameter / 2;
   const holes = orderHoles(holeList(ctx));
-  const pitch = Number(q.pitch) > 0 ? Number(q.pitch) : Math.min(q.stepdown, R * 0.5);
+  const pitch = Number(q.pitch) > 0 ? Number(q.pitch) : Math.min(q.stepdown, q._maxDOC, R * 0.5); // auto: 0.25·D, within machine depth limits
   const safeZ = stock.zmax + q.clearance, retractZ = stock.zmax + q.retract;
   const moves = [];
   const M = (t, p) => moves.push({ t, x: p[0], y: p[1], z: p[2] });
@@ -630,8 +679,20 @@ function bore(ctx) {
     for (const p of hx) M(RAMP, p);
     const a = Math.atan2(hx[hx.length - 1][1] - h.y, hx[hx.length - 1][0] - h.x);
     if (q.finishPass !== false) for (const p of helixPts(h.x, h.y, rh, zb, zb, 1, q.direction !== 'conventional', a).slice(1)) M(CUT, p);
-    // full circle at bottom using helixPts with zero pitch fallback
-    M(CUT, [h.x, h.y, zb]);
+    // spring passes: a full circle at the bottom, then a full-depth large-pitch helix up the finished wall (and back down for more)
+    let atBottom = true, aEnd = a;
+    const depth = Math.max(0, h.top - zb), ccw = q.direction !== 'conventional';
+    const sPitch = Math.max(pitch * 2, depth / 3, 0.5);
+    for (let k = 0; k < q.springPasses && depth > 0.01; k++) {
+      const seg = atBottom
+        ? [...helixPts(h.x, h.y, rh, zb, zb, 1, ccw, aEnd).slice(1), ...helixPts(h.x, h.y, rh, zb, h.top, sPitch, ccw, aEnd).slice(1)]
+        : [...helixPts(h.x, h.y, rh, h.top, zb, sPitch, ccw, aEnd).slice(1), ...helixPts(h.x, h.y, rh, zb, zb, 1, ccw, aEnd).slice(1)];
+      for (const p of seg) M(CUT, p);
+      const l = moves[moves.length - 1];
+      aEnd = Math.atan2(l.y - h.y, l.x - h.x);
+      atBottom = !atBottom;
+    }
+    if (atBottom) M(CUT, [h.x, h.y, zb]);
     M(RAPID, [h.x, h.y, retractZ]);
   }
   if (moves.length) { const l = moves[moves.length - 1]; M(RAPID, [l.x, l.y, safeZ]); }
@@ -740,6 +801,38 @@ function rasterPasses(ctx, fp, angleDeg, zigzag) {
     }
   }
   return passes;
+}
+
+// Waterline levels on a vertical wall are identical loops: where the exact slice does not change between
+// consecutive levels, keep only levels at most one effective depth of cut apart. The bottom level and the
+// levels either side of every geometry change are always kept; sloped walls keep every level.
+function mergeWaterlineLevels(ctx, levels) {
+  const { q } = ctx;
+  if (levels.length < 3 || !ctx.tris || ctx.noExact || !exactTool(ctx, false)) return levels;
+  const maxStep = Math.max(q._maxDOC ?? Infinity, 1e-3);
+  if (!isFinite(maxStep)) return levels;
+  const T = 0.005;
+  const sig = z => toLoops(sliceAbove(ctx.tris, z - (q.axialLeave || 0) + 1e-3)).map(l => {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity, per = 0;
+    l.pts.forEach((p, i) => { const b = l.pts[(i + 1) % l.pts.length]; per += Math.hypot(b[0] - p[0], b[1] - p[1]); x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]); y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]); });
+    return { a: l.area, per, x0, y0, x1, y1, hole: !!l.hole };
+  }).sort((u, v) => u.x0 - v.x0 || u.y0 - v.y0 || u.a - v.a);
+  const same = (A, B) => A.length === B.length && A.every((u, i) => { const v = B[i]; return u.hole === v.hole && Math.abs(u.x0 - v.x0) < T && Math.abs(u.y0 - v.y0) < T && Math.abs(u.x1 - v.x1) < T && Math.abs(u.y1 - v.y1) < T && Math.abs(u.per - v.per) < 4 * T && Math.abs(u.a - v.a) < T * Math.max(1, u.per); });
+  const sigs = levels.map(sig);
+  const n = levels.length, keep = new Uint8Array(n);
+  keep[0] = 1; keep[n - 1] = 1;
+  for (let i = 1; i < n; i++) if (!same(sigs[i - 1], sigs[i])) { keep[i] = 1; keep[i - 1] = 1; }
+  // inside each run of identical levels keep a level at least every maxStep
+  let last = 0;
+  for (let i = 1; i < n; i++) {
+    if (keep[i]) { last = i; continue; }
+    // farthest level within maxStep of the last kept one, within this run
+    let j = i;
+    while (j + 1 < n && !keep[j + 1] && levels[last] - levels[j + 1] <= maxStep + 1e-6) j++;
+    if (j + 1 < n && keep[j + 1] && levels[last] - levels[j + 1] <= maxStep + 1e-6) { i = j; continue; }
+    keep[j] = 1; last = j; i = j;
+  }
+  return levels.filter((_, i) => keep[i]);
 }
 
 function waterline(ctx, fp, levels, slopeMin, slopeMax, rampMode) {
@@ -1011,8 +1104,11 @@ function flatOps(ctx, full) {
     const offs = [];
     for (let d = g.res * 0.5, i = 0; d <= max && i < count; d += q.stepover, i++) offs.push(d);
     if (full) offs.reverse();
-    for (const d of offs) for (const c of isoLoops(B, g, d, g.res * 3))
-      passes.push({ pts: with3(orient(simplify(c.pts, 0.005), fB, false, climb), f.z + q.axialLeave), closed: c.closed, entry: 'plunge', zTop: f.z + 1 });
+    offs.forEach((d, oi) => { for (const c of isoLoops(B, g, d, g.res * 3)) {
+      const pass = { pts: with3(orient(simplify(c.pts, 0.005), fB, false, climb), f.z + q.axialLeave), closed: c.closed, entry: 'plunge', zTop: f.z + 1 };
+      // spring passes (flat): repeat the ring next to the wall (the last one, offsets run inside-out)
+      passes.push(full && oi === offs.length - 1 ? springCopy(pass, q.springPasses) : pass);
+    } });
   }
   return { passes, cl: offsetGrid(Cl, q.axialLeave), stayDown: q.stayDown, ordered: full ? 'as-is' : 'nn' };
 }
@@ -1070,7 +1166,17 @@ export function runStrategy(type, ctx) {
     case 'face': return face(ctx);
     case 'adaptive2d': return clearing(ctx, 'adaptive', false);
     case 'adaptive': return clearing(ctx, 'adaptive', false);
-    case 'pocket2d': return clearing(ctx, 'pocket', true);
+    case 'pocket2d': {
+      const out = clearing(ctx, 'pocket', true);
+      if (q.springPasses && out.passes.length) {
+        // the wall loops (outermost ring) of the lowest level get repeated in place
+        const zb = Math.min(...out.passes.map(p => p.pts[0][2]));
+        const low = out.passes.filter(p => Math.abs(p.pts[0][2] - zb) < 1e-6);
+        const wall = Math.max(...low.map(p => p.ring ?? 0));
+        out.passes = out.passes.map(p => Math.abs(p.pts[0][2] - zb) < 1e-6 && (p.ring ?? 0) === wall ? springCopy(p, q.springPasses) : p);
+      }
+      return out;
+    }
     case 'pocket': return clearing(ctx, 'pocket', false);
     case 'contour2d': return contour2d(ctx);
     case 'slot': { const top = q.top ?? stock.zmax; return pathPasses(ctx, () => top - (Number(q.depth) || 1), top); }
@@ -1086,8 +1192,13 @@ export function runStrategy(type, ctx) {
     case 'contour': case 'ramp': {
       const fp = finishPrep(ctx, null);
       const top = q.top ?? part.zmax, bottom = q.bottom ?? part.zmin;
-      const levels = levelsFrom(top, bottom, q.stepdown);
-      const passes = waterline(ctx, fp, levels, Number(q.minSlope) || 0, q.maxSlope == null ? 90 : Number(q.maxSlope), type === 'ramp');
+      let levels = levelsFrom(top, bottom, q.stepdown);
+      if (type === 'contour') levels = mergeWaterlineLevels(ctx, levels);
+      let passes = waterline(ctx, fp, levels, Number(q.minSlope) || 0, q.maxSlope == null ? 90 : Number(q.maxSlope), type === 'ramp');
+      if (type === 'contour' && q.springPasses && passes.length) {
+        const zb = Math.min(...passes.map(p => p.level));
+        passes = passes.map(p => p.level === zb ? springCopy(p, q.springPasses) : p);
+      }
       return { passes, cl: fp.Cl, stayDown: q.stayDown, ordered: 'level' };
     }
     case 'steepShallow': {
@@ -1095,7 +1206,7 @@ export function runStrategy(type, ctx) {
       const fpS = finishPrep({ ...ctx, q: { ...q, minSlope: 0, maxSlope: t + 2 } });
       const shallow = q.shallowMode === 'parallel' ? rasterPasses(ctx, fpS, 45, true) : scallopPasses(ctx, fpS);
       const fpA = finishPrep({ ...ctx, q: { ...q, minSlope: 0, maxSlope: 90 } });
-      const levels = levelsFrom(q.top ?? part.zmax, q.bottom ?? part.zmin, q.stepdown);
+      const levels = mergeWaterlineLevels(ctx, levelsFrom(q.top ?? part.zmax, q.bottom ?? part.zmin, q.stepdown));
       const steep = waterline(ctx, fpA, levels, t, 90, false);
       return { passes: [...shallow, ...steep], cl: fpA.Cl, stayDown: q.stayDown, ordered: 'nn' };
     }

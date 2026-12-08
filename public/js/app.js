@@ -861,7 +861,7 @@ function generateOp(op, opts) {
 const failed = op => op.status === 'error' || (op.status === 'ok' && !op.moves?.length);
 const DRILLY = new Set(['drill', 'bore', 'thread', 'circular']);
 // only roughing-style operations are trimmed; finishing passes are never removed
-const TRIMMABLE = new Set(['face', 'adaptive', 'adaptive2d', 'pocket', 'pocket2d', 'contour2d', 'slot', 'circular']);
+const TRIMMABLE = new Set(['face', 'adaptive', 'adaptive2d', 'pocket', 'pocket2d', 'contour2d', 'contour', 'flat', 'bore', 'slot', 'circular']);
 const trimFor = op => state.settings.trimAir !== false && TRIMMABLE.has(op.type);
 const needsStock = op => trimFor(op) || !!op.params?.restOnly;
 
@@ -1157,7 +1157,7 @@ function advanceSim(t) {
     sim.idx++;
   }
   sim.tDone = t;
-  ss.sync(k => sim.partZ[k]);
+  ss.sync(k => intendedCell(k) ? -Infinity : sim.partZ[k]);
   $('#simSlider').value = Math.round(1000 * t / Math.max(1e-9, tl.total));
   $('#simTime').textContent = `${fmtTime(t)} / ${fmtTime(tl.total)}`;
   const e = tl.entries[sim.ei];
@@ -1179,7 +1179,8 @@ function simChecks(s, e) {
     if (!sim.seen.has(key)) { sim.seen.add(key); sim.holder.push({ opId: e.op.id, t: s.t1, depth: top - z, flute }); }
   }
 }
-const INTENDED_CUT = new Set(['chamfer2d', 'engrave', 'vcarve', 'trace', 'slot', 'project', 'thread']);
+const INTENDED_CUT = new Set(['chamfer2d', 'engrave', 'vcarve', 'trace', 'slot', 'project', 'thread', 'drill', 'spot', 'bore', 'circular']);
+const intendedCell = k => { const ei = sim.ss.owner[k]; return ei >= 0 && INTENDED_CUT.has(sim.tl.entries[ei]?.op.type); };
 function finishSimReport() {
   const { ss, partZ, tl } = sim;
   const gouges = new Map();

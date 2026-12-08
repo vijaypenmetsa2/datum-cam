@@ -1,7 +1,7 @@
 // Turns cutting passes into a full move list: ordering, stay-down links, minimal-lift
 // retracts, ramp / helix / plunge entries. Moves are { t, x, y, z } with
 // t: 0 rapid, 1 cut, 2 plunge, 3 ramp/lead.
-import { sample, NEG } from './field.js';
+import { sample, NEG, toolProfile } from './field.js';
 
 export const RAPID = 0, CUT = 1, PLUNGE = 2, RAMP = 3;
 
@@ -14,31 +14,165 @@ function rotateTo(pts, p) {
   return bi ? [...pts.slice(bi), ...pts.slice(0, bi)] : pts;
 }
 
+// Distance from p to a pass (best orientation). Passes that carry spring passes are pinned (not rotated/reversed).
+function unitDist(p, cur, allowReverse, pinned) {
+  if (p.closed) {
+    if (pinned) return { d: d2(p.pts[0], cur), rev: false, start: p.pts[0] };
+    let m = Infinity, sp = p.pts[0];
+    const step = Math.max(1, Math.floor(p.pts.length / 64));
+    for (let k = 0; k < p.pts.length; k += step) { const d = d2(p.pts[k], cur); if (d < m) { m = d; sp = p.pts[k]; } }
+    return { d: m, rev: false, start: sp };
+  }
+  const a = d2(p.pts[0], cur), b = d2(p.pts[p.pts.length - 1], cur);
+  if (allowReverse && !pinned && !p.noReverse && b < a) return { d: b, rev: true, start: p.pts[p.pts.length - 1] };
+  return { d: a, rev: false, start: p.pts[0] };
+}
+
+// Spring passes must directly follow the pass they repeat. A separate spring pass (pass.spring, starting where the
+// previous pass ended) is bound to that pass as one unit. A spring that was concatenated into its own pass
+// (pass.spring on the pass itself, repeated loop) simply travels with that pass.
+const endOf = (p) => p.closed ? p.pts[0] : p.pts[p.pts.length - 1];
+function bindUnits(passes) {
+  const units = [];
+  for (const p of passes) {
+    const u = units[units.length - 1];
+    if (p.spring && u && p.pts?.length && d2(p.pts[0], endOf(u.sp.length ? u.sp[u.sp.length - 1] : u.p)) < 0.05) u.sp.push(p);
+    else units.push({ p, sp: p._sp ? p._sp.slice() : [] });
+  }
+  return units;
+}
+function emitUnit(u, cur, allowReverse, out) {
+  const pinned = u.sp.length > 0;
+  let p = u.p;
+  const { rev } = unitDist(p, cur, allowReverse, pinned);
+  if (p.closed && !pinned) p = { ...p, pts: rotateTo(p.pts, cur) };
+  else if (rev) p = { ...p, pts: p.pts.slice().reverse() };
+  if (p._sp) { const { _sp, ...r } = p; p = r; }
+  out.push(p);
+  for (const s of u.sp) out.push(s);
+  return endOf(u.sp.length ? u.sp[u.sp.length - 1] : p);
+}
+
 // Greedy nearest-neighbour ordering. Open passes may be reversed, closed ones rotated.
+// Spring passes stay directly behind the pass they repeat.
 export function orderPasses(passes, start, { allowReverse = true } = {}) {
-  const left = passes.slice();
+  const left = bindUnits(passes);
   const out = [];
   let cur = start;
   while (left.length) {
-    let bi = 0, bd = Infinity, rev = false;
+    let bi = 0, bd = Infinity;
     for (let i = 0; i < left.length; i++) {
-      const p = left[i];
-      if (p.closed) {
-        let m = Infinity;
-        const step = Math.max(1, Math.floor(p.pts.length / 64));
-        for (let k = 0; k < p.pts.length; k += step) m = Math.min(m, d2(p.pts[k], cur));
-        if (m < bd) { bd = m; bi = i; rev = false; }
-      } else {
-        const a = d2(p.pts[0], cur), b = d2(p.pts[p.pts.length - 1], cur);
-        if (a < bd) { bd = a; bi = i; rev = false; }
-        if (allowReverse && !p.noReverse && b < bd) { bd = b; bi = i; rev = true; }
-      }
+      const { d } = unitDist(left[i].p, cur, allowReverse, left[i].sp.length > 0);
+      if (d < bd) { bd = d; bi = i; }
     }
-    let p = left.splice(bi, 1)[0];
-    if (p.closed) p = { ...p, pts: rotateTo(p.pts, cur) };
-    else if (rev) p = { ...p, pts: p.pts.slice().reverse() };
-    out.push(p);
-    cur = p.closed ? p.pts[0] : p.pts[p.pts.length - 1];
+    cur = emitUnit(left.splice(bi, 1)[0], cur, allowReverse, out);
+  }
+  return out;
+}
+
+// Waterline / contour order: levels stay top-down inside one region (a "chain" of similar loops at successive
+// depths), and the chains are visited nearest-first, so the cutter steps down a wall without hopping elsewhere.
+export function orderLevels(passes, start) {
+  const units = bindUnits(passes);
+  // a loop's region: centroid + size (not point count: a spring pass repeats the loop several times)
+  const geo = (p) => {
+    let x = 0, y = 0, x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    for (const a of p.pts) { x += a[0]; y += a[1]; x0 = Math.min(x0, a[0]); x1 = Math.max(x1, a[0]); y0 = Math.min(y0, a[1]); y1 = Math.max(y1, a[1]); }
+    return { c: [x / p.pts.length, y / p.pts.length], size: Math.max(x1 - x0, y1 - y0) };
+  };
+  const chains = [];
+  for (const u of units) {
+    const { c, size } = geo(u.p);
+    let ch = chains.find(h => Math.hypot(h.c[0] - c[0], h.c[1] - c[1]) < 1.5 && Math.abs(h.size - size) < Math.max(1, h.size * 0.3) && !!h.closed === !!u.p.closed);
+    if (!ch) { ch = { c, size, closed: u.p.closed, list: [] }; chains.push(ch); }
+    ch.list.push(u);
+  }
+  const out = [];
+  let cur = start;
+  const rem = chains.slice();
+  const lvl = (u) => u.p.level ?? u.p.pts[0][2];
+  while (rem.length) {
+    let bi = 0, bd = Infinity;
+    rem.forEach((ch, i) => {
+      const top = Math.max(...ch.list.map(lvl));
+      for (const u of ch.list) if (lvl(u) === top) { const d = unitDist(u.p, cur, true, u.sp.length > 0).d; if (d < bd) { bd = d; bi = i; } }
+    });
+    const ch = rem.splice(bi, 1)[0];
+    const byL = new Map();
+    for (const u of ch.list) (byL.get(lvl(u)) || byL.set(lvl(u), []).get(lvl(u))).push(u);
+    for (const l of [...byL.keys()].sort((a, b) => b - a)) {
+      const sub = byL.get(l).map(u => ({ ...u.p, _sp: u.sp }));
+      for (const p of orderPasses(sub, cur)) { out.push(p); cur = endOf(p); }
+    }
+  }
+  // springs were emitted by orderPasses (flattened with _sp stripped); keep their bound order
+  return out;
+}
+
+// Adaptive order: levels top-down; within a level nearest-neighbour, but a pass may only start where the
+// level is already cleared (outside the stock, or swept by an earlier pass), because its entry is a plunge.
+// If nothing is eligible the lowest remaining wavefront group goes next. Finishing passes (group >= 1e9) last.
+export function orderGroups(passes, start, { stock, R = 3 } = {}) {
+  const units = bindUnits(passes);
+  const key = (u) => u.p.pts[0][2].toFixed(4);
+  const levels = new Map();
+  for (const u of units) (levels.get(key(u)) || levels.set(key(u), []).get(key(u))).push(u);
+  const keys = [...levels.keys()].sort((a, b) => b - a);
+  const out = [];
+  let cur = start;
+  // cleared-this-level mask
+  let g = null;
+  if (stock) {
+    const m = R + 2, w = stock.xmax - stock.xmin + 2 * m, h = stock.ymax - stock.ymin + 2 * m;
+    const res = Math.max(0.5, Math.sqrt(w * h / 4e5));
+    g = { res, x0: stock.xmin - m, y0: stock.ymin - m, nx: Math.ceil(w / res) + 1, ny: Math.ceil(h / res) + 1 };
+    g.data = new Uint8Array(g.nx * g.ny);
+  }
+  const rr = R * 0.9, n = g ? Math.ceil(rr / g.res) : 0, offs = [];
+  if (g) for (let dj = -n; dj <= n; dj++) for (let di = -n; di <= n; di++) if (Math.hypot(di, dj) * g.res <= rr) offs.push(di, dj);
+  const resetMask = () => {
+    if (!g) return;
+    for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++) {
+      const x = g.x0 + i * g.res, y = g.y0 + j * g.res;
+      g.data[j * g.nx + i] = (x < stock.xmin || x > stock.xmax || y < stock.ymin || y > stock.ymax) ? 1 : 0;
+    }
+  };
+  const cleared = (pt) => {
+    const i = Math.round((pt[0] - g.x0) / g.res), j = Math.round((pt[1] - g.y0) / g.res);
+    return i < 0 || j < 0 || i >= g.nx || j >= g.ny || g.data[j * g.nx + i] === 1;
+  };
+  const stampPath = (p) => {
+    const pts = p.closed ? [...p.pts, p.pts[0]] : p.pts;
+    const stampAt = (x, y) => {
+      const ci = Math.round((x - g.x0) / g.res), cj = Math.round((y - g.y0) / g.res);
+      for (let k = 0; k < offs.length; k += 2) {
+        const i = ci + offs[k], j = cj + offs[k + 1];
+        if (i >= 0 && j >= 0 && i < g.nx && j < g.ny) g.data[j * g.nx + i] = 1;
+      }
+    };
+    stampAt(pts[0][0], pts[0][1]);
+    for (let k = 1; k < pts.length; k++) {
+      const L = d2(pts[k], pts[k - 1]), m = Math.max(1, Math.ceil(L / g.res));
+      for (let s = 1; s <= m; s++) { const t = s / m; stampAt(pts[k - 1][0] + (pts[k][0] - pts[k - 1][0]) * t, pts[k - 1][1] + (pts[k][1] - pts[k - 1][1]) * t); }
+    }
+  };
+  const grp = (u) => u.p.group ?? 0;
+  for (const k of keys) {
+    const left = levels.get(k);
+    resetMask();
+    while (left.length) {
+      const main = left.filter(u => grp(u) < 1e9);
+      const pool = main.length ? main : left;
+      const info = pool.map(u => ({ u, ...unitDist(u.p, cur, true, u.sp.length > 0) }));
+      let cand = main.length && g ? info.filter(x => cleared(x.start)) : info;
+      if (!cand.length) { const mg = Math.min(...info.map(x => grp(x.u))); cand = info.filter(x => grp(x.u) === mg); }
+      let best = cand[0];
+      for (const x of cand) if (x.d < best.d) best = x;
+      left.splice(left.indexOf(best.u), 1);
+      const before = out.length;
+      cur = emitUnit(best.u, cur, true, out);
+      if (g) for (let q = before; q < out.length; q++) stampPath(out[q]);
+    }
   }
   return out;
 }
@@ -105,25 +239,100 @@ function helix(cx, cy, r, zFrom, zTo, angleDeg) {
   return pts;
 }
 
+// Is the straight move a -> b (3D) clear of the tool-compensated surface? The first / last grid cell are
+// skipped (1.25 cells): at a vertical wall the surface jumps there although both end points are valid positions.
+function pathClear(cl, a, b, tol) {
+  if (!cl) return true;
+  const L = d2(a, b), res = cl.res;
+  const skip = res * 1.25; // bilinear sampling reaches one cell beyond a node
+  if (L <= 2 * skip) return true;
+  const t0 = skip / L, t1 = 1 - t0, n = Math.max(1, Math.ceil((t1 - t0) * L / (res * 0.75)));
+  for (let s = 0; s <= n; s++) {
+    const t = t0 + (t1 - t0) * s / n;
+    const v = sample(cl, a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
+    if (v > a[2] + (b[2] - a[2]) * t + tol) return false;
+  }
+  return true;
+}
+
+// Coarse record of what the cutter has removed (a heightfield stamped along cutting moves) so that entries
+// can start just above the material that is really still there. Conservative: stamps are a little smaller
+// than the tool, queries a little larger.
+function makeTracker(g, tool) {
+  const R = tool.diameter / 2, prof = toolProfile(tool), res = g.res;
+  const sr = Math.max(0, R - res * 0.5), qr = R + res, sn = Math.ceil(sr / res), qn = Math.ceil(qr / res);
+  const fp = [], qo = [];
+  for (let dj = -sn; dj <= sn; dj++) for (let di = -sn; di <= sn; di++) { const rho = Math.hypot(di, dj) * res; if (rho <= sr) fp.push(di, dj, prof(rho)); }
+  for (let dj = -qn; dj <= qn; dj++) for (let di = -qn; di <= qn; di++) if (Math.hypot(di, dj) * res <= qr) qo.push(di, dj);
+  let top = -Infinity;
+  for (let k = 0; k < g.data.length; k++) if (g.data[k] > top) top = g.data[k];
+  const stampAt = (x, y, z) => {
+    const ci = Math.round((x - g.x0) / res), cj = Math.round((y - g.y0) / res);
+    for (let k = 0; k < fp.length; k += 3) {
+      const i = ci + fp[k], j = cj + fp[k + 1];
+      if (i < 0 || j < 0 || i >= g.nx || j >= g.ny) continue;
+      const idx = j * g.nx + i, zz = z + fp[k + 2];
+      if (zz < g.data[idx]) g.data[idx] = zz;
+    }
+  };
+  return {
+    seg(a, b) {
+      if (Math.min(a[2], b[2]) > top) return;
+      const L = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]), n = Math.max(1, Math.ceil(L / (res * 0.75)));
+      for (let s = 1; s <= n; s++) { const u = s / n; stampAt(a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u); }
+    },
+    // highest material under the tool footprint at (x, y); Infinity when unknown (outside the record)
+    top(x, y) {
+      const ci = Math.round((x - g.x0) / res), cj = Math.round((y - g.y0) / res);
+      let m = -Infinity;
+      for (let k = 0; k < qo.length; k += 2) {
+        const i = ci + qo[k], j = cj + qo[k + 1];
+        if (i < 0 || j < 0 || i >= g.nx || j >= g.ny) return Infinity;
+        const v = g.data[j * g.nx + i];
+        if (v > m) m = v;
+      }
+      return m;
+    },
+  };
+}
+
+const SAME_XY = 0.05;
+
 /**
  * passes: [{ pts:[[x,y,z]..], closed, entry:'ramp'|'helix'|'plunge'|'none', zTop, helix:{cx,cy,r} }]
- * opts: { safeZ, retractZ, cl, stayDown, rampAngle, feedClear, start }
+ * opts: { safeZ, retractZ, cl, stayDown, rampAngle, feedClear, start, tool, track }
+ *   track: heightfield of the material still standing (mutated: gets stamped by the emitted cuts); needs tool.
  */
 export function link(passes, opts) {
   const moves = [];
   const { safeZ, retractZ, cl } = opts;
   const stayDown = opts.stayDown ?? 0;
   const clear = opts.feedClear ?? 1;
-  const push = (t, p) => moves.push({ t, x: p[0], y: p[1], z: p[2] });
+  const trk = opts.track && opts.tool ? makeTracker(opts.track, opts.tool) : null;
+  let last = null;
+  const push = (t, p) => {
+    if (trk && t !== RAPID && last) trk.seg(last, p);
+    moves.push({ t, x: p[0], y: p[1], z: p[2] });
+    last = p;
+  };
   let cur = null;
   for (const pass of passes) {
     if (!pass.pts?.length) continue;
     let pts = pass.closed ? [...pass.pts, pass.pts[0]] : pass.pts;
     const p0 = pts[0];
     let linked = false;
-    if (cur && stayDown > 0 && d2(cur, p0) <= stayDown && Math.abs(cur[2] - p0[2]) < 2 * (opts.maxStep || 5)) {
-      const hi = maxAlong(cl, cur, p0);
-      if (hi <= Math.min(cur[2], p0[2]) + 0.002) { push(CUT, p0); linked = true; }
+    const entry = pass.entry || 'plunge';
+    const maxStep = opts.maxStep || 5;
+    if (cur && d2(cur, p0) < SAME_XY) {
+      // same spot (spring passes, level steps): straight up / down, never lift
+      const dz = p0[2] - cur[2];
+      if (Math.abs(dz) < 2 * maxStep && (dz > -0.05 || entry === 'plunge' || entry === 'none')) {
+        if (Math.hypot(d2(cur, p0), dz) > 1e-6) push(dz < -0.05 ? PLUNGE : CUT, p0);
+        linked = true;
+      }
+    }
+    if (!linked && cur && stayDown > 0 && d2(cur, p0) <= stayDown && Math.abs(cur[2] - p0[2]) < 2 * maxStep) {
+      if (pathClear(cl, cur, p0, 0.002)) { push(CUT, p0); linked = true; }
     }
     if (!linked) {
       const entryTop = Math.max(pass.zTop ?? p0[2], p0[2]);
@@ -137,30 +346,42 @@ export function link(passes, opts) {
         push(RAPID, [p0[0], p0[1], safeZ]);
         push(RAPID, [p0[0], p0[1], retractZ]);
       }
-      const above = entryTop + clear;
-      const entry = pass.entry || 'plunge';
+      // entry start height: just above the material still standing there (never above zTop + clear)
+      const capTop = entryTop + clear;
+      const above = (x, y, zFloor) => trk ? Math.min(capTop, Math.max(trk.top(x, y) + 1, zFloor)) : capTop;
+      // first path point that is within 0.5 of the material: the entry may start there instead of at the top
+      const firstLow = (path) => {
+        let s = 0;
+        for (let k = 1; k < path.length; k++) { if (path[k][2] >= trk.top(path[k][0], path[k][1]) + 0.5) s = k; else break; }
+        return s;
+      };
       if (entry === 'helix' && pass.helix) {
         const { cx, cy, r } = pass.helix;
         const h = helix(cx, cy, r, entryTop, p0[2], opts.rampAngle ?? 3);
-        const last = moves[moves.length - 1];
-        push(RAPID, [h[0][0], h[0][1], last.z]);
-        push(RAPID, [h[0][0], h[0][1], Math.min(last.z, above)]);
-        for (const q of h) push(RAMP, q);
+        const sIdx = trk ? firstLow(h) : 0;
+        const hs = h[sIdx], ab = sIdx ? Math.min(capTop, hs[2] + clear) : capTop;
+        const lz = moves[moves.length - 1].z;
+        push(RAPID, [hs[0], hs[1], lz]);
+        push(RAPID, [hs[0], hs[1], Math.min(lz, ab)]);
+        for (let k = sIdx; k < h.length; k++) push(RAMP, h[k]);
         push(RAMP, p0);
       } else if (entry === 'ramp' && pass.closed && entryTop - p0[2] > 0.01) {
         const r = rampAlong(pass.pts, entryTop, p0[2], opts.rampAngle ?? 3);
         if (r.length) {
-          const last = moves[moves.length - 1];
-          push(RAPID, [r[0][0], r[0][1], last.z]);
-          push(RAPID, [r[0][0], r[0][1], Math.min(last.z, above)]);
-          push(PLUNGE, r[0]);
-          for (let k = 1; k < r.length; k++) push(RAMP, r[k]);
+          const sIdx = trk ? firstLow(r) : 0;
+          const rs = r[sIdx], ab = sIdx ? Math.min(capTop, rs[2] + clear) : above(rs[0], rs[1], rs[2] + 0.5);
+          const lz = moves[moves.length - 1].z;
+          push(RAPID, [rs[0], rs[1], lz]);
+          push(RAPID, [rs[0], rs[1], Math.min(lz, ab)]);
+          push(PLUNGE, rs);
+          for (let k = sIdx + 1; k < r.length; k++) push(RAMP, r[k]);
         } else {
-          push(RAPID, [p0[0], p0[1], Math.min(moves[moves.length - 1].z, above)]);
+          push(RAPID, [p0[0], p0[1], Math.min(moves[moves.length - 1].z, capTop)]);
           push(PLUNGE, p0);
         }
       } else {
-        push(RAPID, [p0[0], p0[1], Math.min(moves[moves.length - 1].z, Math.max(above, p0[2] + clear))]);
+        const ab = trk ? above(p0[0], p0[1], p0[2] + 0.5) : Math.max(capTop, p0[2] + clear);
+        push(RAPID, [p0[0], p0[1], Math.min(moves[moves.length - 1].z, ab)]);
         push(PLUNGE, p0);
       }
     }

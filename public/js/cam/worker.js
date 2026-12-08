@@ -3,7 +3,7 @@
 // so later operations can skip air cuts and rest-machine only what is left.
 import { buildHeightmap, cloneGrid, sample, NEG, toolProfile } from './field.js';
 import { runStrategy, resolveParams } from './strategies.js';
-import { link, orderPasses, packMoves } from './link.js';
+import { link, orderPasses, orderLevels, orderGroups, packMoves } from './link.js';
 import { partSummary } from './features.js';
 
 let model = null;          // { tris: Float32Array, bounds }
@@ -184,6 +184,22 @@ function trimAir(moves, tool) {
   return { moves: a, saved, removedRuns };
 }
 
+// Record of the material still standing, for entry heights while linking: the rest-stock grid when this op runs
+// after the earlier ones, otherwise a coarse full-stock block. link() stamps this op's own cuts into it.
+function makeTrack(stock, useRemain) {
+  if (useRemain) return cloneGrid(remain.grid);
+  const margin = 6;
+  const w = stock.xmax - stock.xmin + 2 * margin, h = stock.ymax - stock.ymin + 2 * margin;
+  const res = Math.max(0.5, Math.sqrt(w * h / 1e6));
+  const g = { nx: Math.ceil(w / res) + 1, ny: Math.ceil(h / res) + 1, x0: stock.xmin - margin, y0: stock.ymin - margin, res, data: null };
+  g.data = new Float32Array(g.nx * g.ny);
+  for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++) {
+    const x = g.x0 + i * res, y = g.y0 + j * res;
+    g.data[j * g.nx + i] = (x >= stock.xmin && x <= stock.xmax && y >= stock.ymin && y <= stock.ymax) ? stock.zmax : NEG;
+  }
+  return g;
+}
+
 // Any cutting point that would pass over a clamp is lifted above it (the tool hops over).
 function hopFixtures(passes, fixtures, pad, warn) {
   let hopped = 0;
@@ -245,20 +261,14 @@ function generate(msg) {
     if (fixtures?.length) passes = hopFixtures(passes, fixtures, tool.diameter / 2 + clear, warn);
     const before = linkTravel(passes);
     if (out.ordered === 'nn') passes = orderPasses(passes, [stock.xmin, stock.ymin]);
-    else if (out.ordered === 'level') {
-      const byLevel = new Map();
-      for (const p of passes) (byLevel.get(p.level) || byLevel.set(p.level, []).get(p.level)).push(p);
-      let cur = [stock.xmin, stock.ymin]; passes = [];
-      for (const lv of [...byLevel.keys()].sort((a, b) => b - a)) {
-        const o = orderPasses(byLevel.get(lv), cur);
-        passes.push(...o);
-        const last = o[o.length - 1]; cur = last.closed ? last.pts[0] : last.pts[last.pts.length - 1];
-      }
-    } else if (out.ordered === 'group' || out.ordered === 'ring') {
-      const key = p => `${p.pts[0][2].toFixed(4)}|${out.ordered === 'group' ? p.group : p.ring}`;
+    else if (out.ordered === 'level') passes = orderLevels(passes, [stock.xmin, stock.ymin]);
+    else if (out.ordered === 'group') passes = orderGroups(passes, [stock.xmin, stock.ymin], { stock, R: tool.diameter / 2 });
+    else if (out.ordered === 'ring') {
+      const key = p => `${p.pts[0][2].toFixed(4)}|${p.ring}`;
       const groups = [];
       const map = new Map();
-      for (const p of passes) { const k = key(p); if (!map.has(k)) { map.set(k, []); groups.push(k); } map.get(k).push(p); }
+      let lastK = null;
+      for (const p of passes) { const k = p.spring && lastK !== null ? lastK : key(p); lastK = k; if (!map.has(k)) { map.set(k, []); groups.push(k); } map.get(k).push(p); }
       let cur = [stock.xmin, stock.ymin]; passes = [];
       for (const k of groups) {
         const o = orderPasses(map.get(k), cur);
@@ -270,6 +280,7 @@ function generate(msg) {
     moves = link(passes, {
       safeZ: topRef + q.clearance, retractZ: topRef + q.retract, cl: out.cl || (fixtures?.length ? H : null),
       stayDown: out.stayDown || 0, rampAngle: q.rampAngle, feedClear: 1, maxStep: q.stepdown,
+      tool, track: makeTrack(stock, useRemain),
     });
     if (fixtures?.length) for (const m of moves) if (m.t === 0) m.z = Math.max(m.z, fixtureTopAt(fixtures, m.x, m.y, tool.diameter / 2 + clear));
   }
