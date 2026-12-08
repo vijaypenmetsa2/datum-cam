@@ -13,6 +13,7 @@ export class StockSim {
     this.h = new Float32Array(this.nx * this.ny).fill(stock.zmax);
     this.dx = new Float32Array(this.nx * this.ny); this.dy = new Float32Array(this.nx * this.ny); // sub-cell wall offsets (mm)
     this.deep = new Uint8Array(this.nx * this.ny); // floor cell already seen well inside a cutter: no wall offset
+    this.snx = new Float32Array(this.nx * this.ny); this.sny = new Float32Array(this.nx * this.ny); // stored surface normal (x,y); nz = sqrt(1-x²-y²)
     this.owner = new Int16Array(this.nx * this.ny).fill(-1); // which timeline entry last cut each cell
     this.cur = -1;
     const geo = new THREE.PlaneGeometry(w, h, this.nx - 1, this.ny - 1);
@@ -53,8 +54,8 @@ export class StockSim {
   }
 
   // remember the current stock as the starting point for rewinds
-  snapshot() { this.base = this.h.slice(); this.baseDeep = this.deep.slice(); this.baseDx = this.dx.slice(); this.baseDy = this.dy.slice(); this.markAllDirty(); }
-  reset() { if (this.base) { this.h.set(this.base); this.dx.set(this.baseDx); this.dy.set(this.baseDy); this.deep.set(this.baseDeep); } else { this.h.fill(this.stock.zmax); this.dx.fill(0); this.dy.fill(0); this.deep.fill(0); } this.owner.fill(-1); this.markAllDirty(); this.sync(this.lastPartHeight); }
+  snapshot() { this.base = this.h.slice(); this.baseDeep = this.deep.slice(); this.baseDx = this.dx.slice(); this.baseDy = this.dy.slice(); this.baseNx = this.snx.slice(); this.baseNy = this.sny.slice(); this.markAllDirty(); }
+  reset() { if (this.base) { this.h.set(this.base); this.dx.set(this.baseDx); this.dy.set(this.baseDy); this.deep.set(this.baseDeep); this.snx.set(this.baseNx); this.sny.set(this.baseNy); } else { this.h.fill(this.stock.zmax); this.dx.fill(0); this.dy.fill(0); this.deep.fill(0); this.snx.fill(0); this.sny.fill(0); } this.owner.fill(-1); this.markAllDirty(); this.sync(this.lastPartHeight); }
   heightAt(x, y) {
     const i = Math.round((x - this.stock.xmin) / this.rx), j = Math.round((y - this.stock.ymin) / this.ry);
     if (i < 0 || j < 0 || i >= this.nx || j >= this.ny) return -Infinity;
@@ -66,6 +67,15 @@ export class StockSim {
     this.R = tool.diameter / 2;
     this.prof = toolProfile(tool);
     this.flat = !['ball', 'bull', 'chamfer', 'vbit', 'spot', 'drill'].includes(tool.type);
+    // analytic profile slope d prof / d rho (clamped), for exact surface normals
+    const R = this.R, SMAX = 25;
+    if (tool.type === 'ball') this.slope = rho => Math.min(SMAX, rho / Math.sqrt(Math.max(1e-12, R * R - rho * rho)));
+    else if (tool.type === 'bull') {
+      const rc = Math.min(tool.cornerRadius || 0, R), fl = R - rc;
+      this.slope = rho => { if (rho <= fl) return 0; const u = rho - fl; return Math.min(SMAX, u / Math.sqrt(Math.max(1e-12, rc * rc - u * u))); };
+    } else if (tool.type === 'drill') { const k = 1 / Math.tan(((tool.angle || 118) / 2) * Math.PI / 180); this.slope = () => k; }
+    else if (!this.flat) { const k = 1 / Math.tan(((tool.angle || 90) / 2) * Math.PI / 180), tip = (tool.tipDiameter || 0) / 2; this.slope = rho => rho <= tip ? 0 : k; }
+    else this.slope = null;
   }
 
   // single point: a zero-length move
@@ -89,8 +99,9 @@ export class StockSim {
 
   _sweep(ax, ay, az, bx, by, bz, flat) {
     const s = this.stock, R = this.R, prof = this.prof;
-    const { nx, ny, h, rx, ry, dx, dy, owner, deep } = this;
-    const res = Math.min(rx, ry), M = R + res, M2 = M * M, R2 = R * R, maxOff = 0.7 * res;
+    const { nx, ny, h, rx, ry, dx, dy, owner, deep, snx, sny } = this;
+    const slope = this.slope;
+    const res = Math.min(rx, ry), M = R + res, M2 = M * M, R2 = R * R, maxOff = 1.0 * res;
     const Rin = Math.max(0, R - res), Rin2 = Rin * Rin, top = s.zmax - 1e-4;
     const i0 = Math.max(0, Math.ceil((Math.min(ax, bx) - M - s.xmin) / rx)), i1 = Math.min(nx - 1, Math.floor((Math.max(ax, bx) + M - s.xmin) / rx));
     const j0 = Math.max(0, Math.ceil((Math.min(ay, by) - M - s.ymin) / ry)), j1 = Math.min(ny - 1, Math.floor((Math.max(ay, by) + M - s.ymin) / ry));
@@ -118,7 +129,10 @@ export class StockSim {
             zz = az + ez * (ez >= 0 ? t0 : t1);
           } else zz = az + ez * t + prof(Math.sqrt(d2));
           let lowered = false;
-          if (zz < hk) { h[idx] = zz; owner[idx] = this.cur; lowered = true; deep[idx] = 0; }
+          if (zz < hk) { h[idx] = zz; owner[idx] = this.cur; lowered = true; deep[idx] = 0;
+            if (flat || d2 < 1e-18) { snx[idx] = 0; sny[idx] = 0; }
+            else { const rr = Math.sqrt(d2), sl = slope(rr), inv = -sl / (rr * Math.sqrt(1 + sl * sl)); snx[idx] = cx * inv; sny[idx] = cy * inv; }
+          }
           else if (!(zz <= hk + 1e-4 && zz < top) || deep[idx]) continue;
           if (d2 <= Rin2) deep[idx] = 1;
           let ox = 0, oy = 0;
@@ -140,7 +154,7 @@ export class StockSim {
           if (i === 0 && ox < 0) ox = 0; else if (i === nx - 1 && ox > 0) ox = 0;
           if (j === 0 && oy < 0) oy = 0; else if (j === ny - 1 && oy > 0) oy = 0;
           if (ox === dx[idx] && oy === dy[idx]) continue;
-          dx[idx] = ox; dy[idx] = oy;
+          dx[idx] = ox; dy[idx] = oy; snx[idx] = -cx / rho; sny[idx] = -cy / rho;
         }
         if (i < ci0) ci0 = i; if (i > ci1) ci1 = i; if (j < cj0) cj0 = j; if (j > cj1) cj1 = j;
       }
@@ -162,9 +176,8 @@ export class StockSim {
     const j0 = Math.max(0, d.j0 - 1), j1 = Math.min(ny - 1, d.j1 + 1);
     const top = stock.zmax, zmin = stock.zmin, span = Math.max(1, stock.zmax - stock.zmin);
     const P = pos.array, C = colors.array, N = normals.array;
-    const { dx, dy } = this;
+    const { dx, dy, snx, sny } = this;
     for (let j = j0; j <= j1; j++) {
-      const jm = j > 0 ? j - 1 : 0, jp = j < ny - 1 ? j + 1 : ny - 1;
       for (let i = i0; i <= i1; i++) {
         const k = j * nx + i, v = map[k] * 3, c4 = map[k] * 4, hk = h[k], thru = hk <= zmin + 1e-3;
         P[v] = stock.xmin + i * rx + dx[k]; P[v + 1] = stock.ymin + j * ry + dy[k]; P[v + 2] = thru ? zmin : hk;
@@ -174,16 +187,9 @@ export class StockSim {
         else { r = 0.62 - cut * 0.25; g = 0.68 - cut * 0.2; b = 0.76 - cut * 0.1; }
         if (partHeight && partHeight(k) - hk > 0.05) { r = 1; g = 0.15; b = 0.15; } // gouge
         C[c4] = r; C[c4 + 1] = g; C[c4 + 2] = b; C[c4 + 3] = thru ? 0 : 1;
-        // normal from the displaced neighbours (one-sided at the edges)
-        const im = i > 0 ? i - 1 : 0, ip = i < nx - 1 ? i + 1 : nx - 1;
-        const ka = j * nx + im, kb = j * nx + ip, kc = jm * nx + i, kd = jp * nx + i;
-        const ux = (ip - im) * rx + dx[kb] - dx[ka], uy = dy[kb] - dy[ka], uz = Math.max(h[kb], zmin) - Math.max(h[ka], zmin);
-        const wx = dx[kd] - dx[kc], wy = (jp - jm) * ry + dy[kd] - dy[kc], wz = Math.max(h[kd], zmin) - Math.max(h[kc], zmin);
-        let nX = uy * wz - uz * wy, nY = uz * wx - ux * wz, nZ = ux * wy - uy * wx;
-        if (nZ < 0) { nX = -nX; nY = -nY; nZ = -nZ; }
-        const len = Math.sqrt(nX * nX + nY * nY + nZ * nZ);
-        if (len < 1e-12) { N[v] = 0; N[v + 1] = 0; N[v + 2] = 1; }
-        else { const inv = 1 / len; N[v] = nX * inv; N[v + 1] = nY * inv; N[v + 2] = nZ * inv; }
+        // stored exact normal (0,0,1 for never-touched cells; horizontal for wall tops)
+        const sx = snx[k], sy = sny[k], q = 1 - sx * sx - sy * sy;
+        N[v] = sx; N[v + 1] = sy; N[v + 2] = q > 0 ? Math.sqrt(q) : 0;
       }
     }
     // rows are contiguous in the PlaneGeometry: one range per attribute covering the spanned rows

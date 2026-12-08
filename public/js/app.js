@@ -37,7 +37,7 @@ const state = {
   ops: [],
   selected: 'setup',
   chat: [],
-  post: { post: 'grbl', units: 'mm', programName: 'part', programNumber: 1001 },
+  post: { post: 'grbl', units: 'mm', programName: 'part', programNumber: 1001, arcs: true },
   summary: null,
   view: { machine: true, part: true, stock: true, paths: true },
   models: { claude: '', codex: '' },
@@ -1770,6 +1770,7 @@ function openPostDialog() {
         <label>Spindle spin-up dwell (s)</label><input id="pDelay" value="${esc(p.spindleDelay ?? 3)}" />
         <label>Tool changes</label><select id="pTc">${tcOpt('pause', 'Pause, I re-zero Z')}${tcOpt('probe', 'Pause + touch-plate probe')}${tcOpt('split', 'One file per tool')}${tcOpt('m6', 'M6 (controller handles it)')}</select>
       </div>
+      <label class="chk" style="padding:6px 0 0"><input type="checkbox" id="pArcs" ${p.arcs !== false ? 'checked' : ''} /> Use arcs (G2/G3) — smoother motion, smaller files</label>
       <p class="muted-p" style="margin-top:6px">Touch-plate position and thickness are in Settings → G-code &amp; tool changes.</p>
       <h5>OPERATIONS</h5>${ready.map(o => `<label class="chk" style="padding:3px 0"><input type="checkbox" data-op="${o.id}" checked /> ${esc(o.name)} <span style="color:var(--dim)">(${esc(toolLabel(toolById(o.toolId)))}${o.status !== 'ok' ? ', will be generated' : ''})</span></label>`).join('')}
       <h5>CHECK BEFORE SAVING</h5><div id="pCheck" class="box"><span class="muted-p">Runs when you preview or save.</span></div>
@@ -1781,6 +1782,7 @@ function openPostDialog() {
     p.programName = dlg.querySelector('#pName').value; p.programNumber = Number(dlg.querySelector('#pNum').value) || 1001;
     p.spindleDelay = Number(dlg.querySelector('#pDelay').value) || 0;
     st.toolChange = dlg.querySelector('#pTc').value;
+    p.arcs = dlg.querySelector('#pArcs').checked;
     persistSoon();
     return [...dlg.querySelectorAll('[data-op]')].filter(c => c.checked).map(c => opById(c.dataset.op));
   };
@@ -1789,7 +1791,7 @@ function openPostDialog() {
     for (const o of ops) if (o.status !== 'ok') await generateOp(o);
     return ops.filter(o => o.status === 'ok' && o.moves?.length).map(o => ({ op: o, tool: toolById(o.toolId), moves: o.moves }));
   };
-  const opts = () => ({ ...p, wcs: wcsPoint(), safeZ: stockBox().zmax + 10, toolChange: st.toolChange === 'split' ? 'pause' : st.toolChange, probe: st.probe });
+  const opts = () => ({ ...p, arcs: p.arcs !== false, arcTol: 0.005, wcs: wcsPoint(), safeZ: stockBox().zmax + 10, toolChange: st.toolChange === 'split' ? 'pause' : st.toolChange, probe: st.probe });
   const showCheck = code => {
     const issues = checkGcode(code, p.post);
     dlg.querySelector('#pCheck').innerHTML = issues.map(([k, t]) => `<div class="chk-line ${k}">${k === 'ok' ? '✓' : k === 'warn' ? '⚠' : '✗'} ${esc(t)}</div>`).join('');
@@ -1967,7 +1969,7 @@ async function refreshUsage(force = false) {
     const u = await r.json();
     if (p === state.provider) renderUsage(r.ok ? u : { error: u.error });
   } catch (e) { renderUsage({ error: e.message }); }
-  usageT = setTimeout(refreshUsage, 5 * 60 * 1000);
+  usageT = setTimeout(refreshUsage, 60 * 1000);
 }
 $('#usage').onclick = () => refreshUsage(true);
 
@@ -2915,8 +2917,7 @@ function checkGcode(code, postKey) {
     if (/\bG90\b/.test(ln)) absolute = true;
     if (/\bM[34]\b/.test(ln)) spindleOn = true;
     if (/\bM5\b/.test(ln)) spindleOn = false;
-    if (/\bG1\b/.test(ln) && !spindleOn) cutBeforeSpindle++;
-    const f = /F([\d.]+)/.exec(ln); if (f) maxF = Math.max(maxF, +f[1]);
+    if (/\bG[123]\b/.test(ln) && !spindleOn) cutBeforeSpindle++;    const f = /F([\d.]+)/.exec(ln); if (f) maxF = Math.max(maxF, +f[1]);
     const s = /S([\d.]+)/.exec(ln); if (s) maxS = Math.max(maxS, +s[1]);
     if (postKey === 'grbl') { if (/\bM6\b/.test(ln)) unsupported.add('M6 (tool change)'); if (/\bG43\b/.test(ln)) unsupported.add('G43'); if (/\bG8[1-3]\b/.test(ln)) unsupported.add('drilling cycles G81–G83'); if (/^O\d/.test(ln)) unsupported.add('O program numbers'); if (/^%/.test(ln)) unsupported.add('% lines'); }
   }

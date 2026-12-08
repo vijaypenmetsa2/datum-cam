@@ -17,6 +17,80 @@ const fmt = (v, d = 3) => {
   return s === '-0' ? '0' : s;
 };
 
+// Greedy arc fitting. points: [[x,y,z],...] (point 0 is the start). Returns [{a, b, arc}] covering the
+// polyline; arc is null (a straight step a->a+1) or { cx, cy, r, cw } for points a..b (>= 4 points, sweep <= 180 deg).
+export function fitArcs(points, tol = 0.005) {
+  const n = points.length;
+  const segs = [];
+  const tryFit = (s, e) => {
+    const A = points[s], B = points[(s + e) >> 1], C = points[e];
+    const d = 2 * (A[0] * (B[1] - C[1]) + B[0] * (C[1] - A[1]) + C[0] * (A[1] - B[1]));
+    if (Math.abs(d) < 1e-12) return null;
+    const a2 = A[0] * A[0] + A[1] * A[1], b2 = B[0] * B[0] + B[1] * B[1], c2 = C[0] * C[0] + C[1] * C[1];
+    const cx = (a2 * (B[1] - C[1]) + b2 * (C[1] - A[1]) + c2 * (A[1] - B[1])) / d;
+    const cy = (a2 * (C[0] - B[0]) + b2 * (A[0] - C[0]) + c2 * (B[0] - A[0])) / d;
+    const r = Math.hypot(A[0] - cx, A[1] - cy);
+    if (!(r >= 0.05 && r <= 5000)) return null;
+    let sign = 0, ang = 0, prevA = Math.atan2(A[1] - cy, A[0] - cx);
+    const angs = [0], das = [];
+    const MAXSEG = 20 * Math.PI / 180;
+    for (let i = s; i <= e; i++) {
+      const p = points[i];
+      if (Math.abs(Math.hypot(p[0] - cx, p[1] - cy) - r) > tol) return null;
+      if (i === s) continue;
+      const q = points[i - 1];
+      let da = Math.atan2(p[1] - cy, p[0] - cx) - prevA;
+      while (da > Math.PI) da -= 2 * Math.PI;
+      while (da < -Math.PI) da += 2 * Math.PI;
+      prevA = Math.atan2(p[1] - cy, p[0] - cx);
+      // Chord sag is not an error (the points are the intended geometry), but a chord on this circle may
+      // only sag the natural amount, and no segment may span a wide angle (that would hide a corner).
+      if (Math.abs(da) > MAXSEG) return null;
+      const L = Math.hypot(p[0] - q[0], p[1] - q[1]);
+      const mid = Math.hypot((p[0] + q[0]) / 2 - cx, (p[1] + q[1]) / 2 - cy);
+      const sag = L * L / (8 * r);
+      if (sag > 3 * tol + 1e-6) return null; // a long chord that sags this much is a straight run, not arc geometry
+      if (Math.abs(mid - r) > tol + sag + 1e-6) return null;
+      das.push(da);
+      if (Math.abs(da) >= 1e-9) {
+        const sg = da > 0 ? 1 : -1;
+        if (sign === 0) sign = sg; else if (sg !== sign) return null;
+      }
+      ang += da;
+      angs.push(ang);
+    }
+    if (sign === 0 || Math.abs(ang) > Math.PI + 1e-4) return null;
+    // Turn angle at each interior vertex must match an inscribed polygon on this circle (rejects corners).
+    for (let i = s + 1; i < e; i++) {
+      const p0 = points[i - 1], p1 = points[i], p2 = points[i + 1];
+      let turn = Math.atan2(p2[1] - p1[1], p2[0] - p1[0]) - Math.atan2(p1[1] - p0[1], p1[0] - p0[0]);
+      while (turn > Math.PI) turn -= 2 * Math.PI;
+      while (turn < -Math.PI) turn += 2 * Math.PI;
+      const k = i - s - 1;
+      if (Math.abs(sign * turn - (Math.abs(das[k]) + Math.abs(das[k + 1])) / 2) > 3 * Math.PI / 180) return null;
+    }
+    const z0 = A[2], z1 = C[2];
+    if (Math.abs(z1 - z0) > 1e-6) {
+      for (let i = s + 1, j = 1; i < e; i++, j++) if (Math.abs(points[i][2] - (z0 + (z1 - z0) * angs[j] / ang)) > tol) return null;
+    } else {
+      for (let i = s; i <= e; i++) if (Math.abs(points[i][2] - z0) > 1e-6) return null;
+    }
+    return { cx, cy, r, cw: sign < 0 };
+  };
+  let s = 0;
+  while (s < n - 1) {
+    let best = null, bestE = -1;
+    for (let e = s + 3; e < n && e - s < 2000; e++) {
+      const arc = tryFit(s, e);
+      if (!arc) break;
+      best = arc; bestE = e;
+    }
+    if (best) { segs.push({ a: s, b: bestE, arc: best }); s = bestE; }
+    else { segs.push({ a: s, b: s + 1, arc: null }); s++; }
+  }
+  return segs;
+}
+
 export function postProcess(entries, opts) {
   // entries: [{ op, tool, moves }]
   const P = POSTS[opts.post] || POSTS.grbl;
@@ -72,6 +146,52 @@ export function postProcess(entries, opts) {
     out(`S${Math.round(f.rpm || 10000)} M3`);
     if (opts.spindleDelay) out(`G4 P${P.dwell === 'ms' || P.dwell === 'ms-marlin' ? Math.round(opts.spindleDelay * 1000) : opts.spindleDelay}`);
     if (f.coolant === 'flood') out('M8'); else if (f.coolant === 'mist' || f.coolant === 'air') out('M7');
+    const feedFor = t => t === 1 ? f.feed : t === 2 ? f.plunge : t === 3 ? (f.ramp || f.feed) : null;
+    const addF = (parts, feed) => {
+      if (feed != null) { const F = fmt(feed * k, inch ? 2 : 0); if (F !== cur.f) { parts.push('F' + F); cur.f = F; } }
+    };
+    const emitLine = (t, mx, my, mz) => {
+      const x = (mx - wcs[0]) * k, y = (my - wcs[1]) * k, z = (mz - wcs[2]) * k;
+      const g = t === 0 ? 'G0' : 'G1';
+      const parts = [];
+      if (g !== cur.g) parts.push(g);
+      const X = fmt(x, dec), Y = fmt(y, dec), Z = fmt(z, dec);
+      if (X !== cur.x) parts.push('X' + X);
+      if (Y !== cur.y) parts.push('Y' + Y);
+      if (Z !== cur.z) parts.push('Z' + Z);
+      if (parts.length === (g !== cur.g ? 1 : 0)) return; // no motion
+      addF(parts, feedFor(t));
+      out(parts.join(' '));
+      cur.g = g; cur.x = X; cur.y = Y; cur.z = Z;
+    };
+    // Try to write an arc (G2/G3) in output units. Returns false if rounding would make the radii mismatch.
+    const emitArc = (t, arc, ex, ey, ez) => {
+      const sx = parseFloat(cur.x), sy = parseFloat(cur.y);
+      const X = fmt(ex, dec), Y = fmt(ey, dec), Z = fmt(ez, dec);
+      const rx = parseFloat(X), ry = parseFloat(Y);
+      let cx = (arc.cx - wcs[0]) * k, cy = (arc.cy - wcs[1]) * k;
+      // centre on the perpendicular bisector of the rounded endpoints, nearest the fitted centre
+      const mx = (sx + rx) / 2, my = (sy + ry) / 2, dx = rx - sx, dy = ry - sy, d = Math.hypot(dx, dy);
+      if (d < 1e-9) return false;
+      const r = (Math.hypot(cx - sx, cy - sy) + Math.hypot(cx - rx, cy - ry)) / 2;
+      const hh = Math.sqrt(Math.max(0, r * r - d * d / 4));
+      const nx = -dy / d, ny = dx / d;
+      const sgn = ((cx - mx) * nx + (cy - my) * ny) >= 0 ? 1 : -1;
+      cx = mx + sgn * hh * nx; cy = my + sgn * hh * ny;
+      const I = fmt(cx - sx, dec), J = fmt(cy - sy, dec);
+      const ci = sx + parseFloat(I), cj = sy + parseFloat(J);
+      if (Math.abs(Math.hypot(ci - sx, cj - sy) - Math.hypot(ci - rx, cj - ry)) / k >= 0.002) return false;
+      const g = arc.cw ? 'G2' : 'G3';
+      const parts = [g, 'X' + X, 'Y' + Y];
+      if (Z !== cur.z) parts.push('Z' + Z);
+      parts.push('I' + I, 'J' + J);
+      addF(parts, feedFor(t));
+      out(parts.join(' '));
+      cur.g = g; cur.x = X; cur.y = Y; cur.z = Z;
+      return true;
+    };
+    const useArcs = opts.arcs !== false;
+    const arcTol = opts.arcTol || 0.005;
     for (let i = 0; i < moves.length; i += 4) {
       const t = moves[i];
       if (t === 4) {
@@ -79,19 +199,25 @@ export function postProcess(entries, opts) {
         out(`G4 P${P.dwell === 's' ? fmt(s, 2) : Math.round(s * 1000)}`);
         continue;
       }
-      const x = (moves[i + 1] - wcs[0]) * k, y = (moves[i + 2] - wcs[1]) * k, z = (moves[i + 3] - wcs[2]) * k;
-      const g = t === 0 ? 'G0' : 'G1';
-      const feed = t === 1 ? f.feed : t === 2 ? f.plunge : t === 3 ? (f.ramp || f.feed) : null;
-      const parts = [];
-      if (g !== cur.g) parts.push(g);
-      const X = fmt(x, dec), Y = fmt(y, dec), Z = fmt(z, dec);
-      if (X !== cur.x) parts.push('X' + X);
-      if (Y !== cur.y) parts.push('Y' + Y);
-      if (Z !== cur.z) parts.push('Z' + Z);
-      if (parts.length === (g !== cur.g ? 1 : 0)) continue; // no motion
-      if (feed != null) { const F = fmt(feed * k, inch ? 2 : 0); if (F !== cur.f) { parts.push('F' + F); cur.f = F; } }
-      out(parts.join(' '));
-      cur.g = g; cur.x = X; cur.y = Y; cur.z = Z;
+      if (useArcs && (t === 1 || t === 3) && i >= 4 && moves[i - 4] !== 4 && cur.x !== null && cur.g !== null) {
+        let end = i;
+        while (end + 4 < moves.length && moves[end + 4] === t) end += 4;
+        if (end - i >= 8) { // at least 4 points including the start
+          const pts = [];
+          for (let j = i - 4; j <= end; j += 4) pts.push([moves[j + 1], moves[j + 2], moves[j + 3]]);
+          const segs = fitArcs(pts, arcTol);
+          if (segs.some(s => s.arc)) {
+            for (const s of segs) {
+              const ep = pts[s.b];
+              if (s.arc && emitArc(t, s.arc, (ep[0] - wcs[0]) * k, (ep[1] - wcs[1]) * k, (ep[2] - wcs[2]) * k)) continue;
+              for (let q = s.a + 1; q <= s.b; q++) emitLine(t, pts[q][0], pts[q][1], pts[q][2]);
+            }
+            i = end;
+            continue;
+          }
+        }
+      }
+      emitLine(t, moves[i + 1], moves[i + 2], moves[i + 3]);
     }
     if (f.coolant && f.coolant !== 'off') out('M9');
   }

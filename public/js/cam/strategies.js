@@ -5,6 +5,26 @@ import {
 } from './field.js';
 import { detectHoles, flatLevels } from './features.js';
 import { RAPID, CUT, PLUNGE, RAMP } from './link.js';
+import { sliceAbove, offsetRegion, toLoops, outersOnly } from './slice.js';
+
+// ---- exact (mesh slice + polygon offset) path generation for flat tools. null/false => use the grid method.
+const ROUND_TOOLS = ['ball', 'bull', 'chamfer', 'vbit', 'spot', 'drill'];
+const exactTool = (ctx, allowBull) => !!ctx.tris && !ctx.noExact && !(allowBull ? ['ball', 'chamfer', 'vbit', 'spot', 'drill'] : ROUND_TOOLS).includes(ctx.tool.type);
+const EXACT_SIMPLIFY = 0.0005; // mm: only drops collinear vertices
+const arcTolOf = q => Math.min(0.003, Math.max(2e-4, (Number(q.tolerance) || 0.01) / 4)); // chord error of offset arcs, mm (<= 0.005)
+// Clipper loops have the material on their left; a climb cut keeps it on the right
+const orientExact = (pts, climb) => climb ? pts.slice().reverse() : pts;
+const exactLoops = (ctx, z, d, outerOnly) => {
+  let region = sliceAbove(ctx.tris, z);
+  if (outerOnly) region = outersOnly(region);
+  // (a hole that shrinks to under 0.25 mm² is a tool that barely fits: no pass worth cutting)
+  return toLoops(offsetRegion(region, d, arcTolOf(ctx.q))).filter(l => !(l.hole && -l.area < 0.25)).map(l => {
+    // drop collinear / redundant vertices (the mesh itself can be denser than needed)
+    const open = simplify([...l.pts, l.pts[0]], EXACT_SIMPLIFY);
+    open.pop();
+    return open.length >= 3 ? { ...l, pts: open } : l;
+  });
+};
 
 const SLOTTING = new Set(['contour2d', 'slot', 'trace', 'engrave', 'chamfer2d']);
 const FINISH3D = new Set(['steepShallow', 'parallel', 'contour', 'scallop', 'pencil', 'spiral', 'radial', 'morphedSpiral', 'project', 'ramp']);
@@ -275,6 +295,40 @@ function face(ctx) {
 }
 
 function contour2d(ctx) {
+  if (exactTool(ctx, true)) { try { return contour2dExact(ctx); } catch (e) { ctx.warn.push('Exact outline failed (' + e.message + '); used the grid method'); } }
+  return contour2dGrid(ctx);
+}
+
+function contour2dExact(ctx) {
+  const { tool, q, stock, part } = ctx;
+  const R = tool.diameter / 2;
+  const bottom = q.bottom ?? part.zmin, top = q.top ?? stock.zmax;
+  const climb = q.direction !== 'conventional';
+  const nFin = Math.max(1, Math.round(Number(q.finishPasses) || 1));
+  const loopsByOff = [];
+  for (let i = nFin - 1; i >= 0; i--) {
+    loopsByOff.push(exactLoops(ctx, bottom + 1e-3, R + q.radialLeave + i * q.stepover, q.side === 'outer only').map(l => orientExact(l.pts, climb)));
+  }
+  const onion = Math.max(0, Number(q.onionSkin) || 0);
+  const levels = levelsFrom(top, bottom + q.axialLeave + onion, q.stepdown);
+  if (onion > 0 && q.finalThrough) levels.push(bottom + q.axialLeave);
+  const tabTop = bottom + (Number(q.tabHeight) || 0);
+  const tabW = (Number(q.tabWidth) || 6) + 2 * R;
+  const picked = q.tabMode === 'picked' ? (q.tabPoints || []).map(p => [+p[0], +p[1]]) : null;
+  const passes = [];
+  let zPrev = top;
+  for (const z of levels) {
+    for (const loops of loopsByOff) for (const lp of loops) {
+      let pts = with3(lp, z);
+      if (q.tabs && z < tabTop) pts = applyTabs(pts, Number(q.tabCount) || 4, tabW, tabTop, 0.1, picked, ctx.fixtures, R);
+      passes.push({ pts, closed: true, entry: 'ramp', zTop: zPrev });
+    }
+    zPrev = z;
+  }
+  return { passes, cl: null, stayDown: q.stayDown, ordered: 'as-is' };
+}
+
+function contour2dGrid(ctx) {
   const { H, tool, q, stock, part } = ctx;
   const R = tool.diameter / 2, g = H, { nx, ny } = g;
   const bottom = q.bottom ?? part.zmin, top = q.top ?? stock.zmax;
@@ -447,6 +501,7 @@ function chamfer2d(ctx, engrave) {
     return pathPasses(ctx, (x, y) => { const h = sample(H, x, y); return (top ?? (h > NEG ? h : stock.zmax)) - (Number(q.depth) || 0.3); }, null);
   }
   const edgeZ = q.edgeZ ?? (flatLevels(H, 9)[0]?.z ?? part.zmax);
+  if (!engrave && exactTool({ ...ctx, tool: { type: 'flat' } }, true)) { try { return chamfer2dExact(ctx, edgeZ); } catch (e) { ctx.warn.push('Exact outline failed (' + e.message + '); used the grid method'); } }
   const mask = new Uint8Array(nx * ny);
   for (let k = 0; k < mask.length; k++) mask[k] = H.data[k] >= edgeZ - 0.01 ? 1 : 0;
   if (q.side === 'outer only') fillHoles(mask, nx, ny);
@@ -465,6 +520,20 @@ function chamfer2d(ctx, engrave) {
   const climb = q.direction !== 'conventional';
   const passes = isoLoops(D, g, off, g.res * 3).map(c => ({
     pts: with3(orient(simplify(c.pts, (q.tolerance || 0.02) * 0.5), fD, false, climb), z), closed: c.closed, entry: 'plunge', zTop: edgeZ,
+  }));
+  return { passes, cl: null, stayDown: 0, ordered: 'nn' };
+}
+
+function chamfer2dExact(ctx, edgeZ) {
+  const { tool, q } = ctx;
+  const half = ((tool.angle || 90) / 2) * Math.PI / 180;
+  const w = Number(q.width) || 0.5, t = Number(q.tipOffset) || 0;
+  const off = Math.max(0.05, t);
+  if ((w + off) > tool.diameter / 2) ctx.warn.push('Chamfer wider than the tool can reach — reduce width or use a bigger tool');
+  const z = edgeZ - (w + off) / Math.tan(half);
+  const climb = q.direction !== 'conventional';
+  const passes = exactLoops(ctx, edgeZ - 0.01, off, q.side === 'outer only').map(l => ({
+    pts: with3(orientExact(l.pts, climb), z), closed: true, entry: 'plunge', zTop: edgeZ,
   }));
   return { passes, cl: null, stayDown: 0, ordered: 'nn' };
 }
@@ -687,7 +756,46 @@ function waterline(ctx, fp, levels, slopeMin, slopeMax, rampMode) {
   };
   const passes = [];
   let zPrev = null;
+  let exact = exactTool(ctx, false), keepX = null;
+  // exact loops sit on the true tool-centre boundary, a pad (0.7 cell) inside the grid's own step, so judge
+  // the slope filter over the nodes within ~1.7 cells instead of the single nearest node
+  const nearOk = () => {
+    const { nx, ny } = g, ok = new Uint8Array(nx * ny), tmp = new Uint8Array(nx * ny), dil = new Uint8Array(nx * ny);
+    for (let k = 0; k < ok.length; k++) { const sl = fp.slope[k]; ok[k] = g.data[k] > NEG && sl >= slopeMin - 3 && sl <= slopeMax + 1e-6 ? 1 : 0; }
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) { let v = 0; for (let d = -2; d <= 2 && !v; d++) { const ii = i + d; if (ii >= 0 && ii < nx && ok[j * nx + ii]) v = 1; } tmp[j * nx + i] = v; }
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) { let v = 0; for (let d = -2; d <= 2 && !v; d++) { const jj = j + d; if (jj >= 0 && jj < ny && tmp[jj * nx + i]) v = 1; } dil[j * nx + i] = v; }
+    return (x, y) => {
+      if (!inRect(stock, x, y, ctx.tool.diameter / 2)) return false;
+      const i = Math.round((x - g.x0) / g.res), j = Math.round((y - g.y0) / g.res);
+      return i >= 0 && j >= 0 && i < nx && j < ny && dil[j * nx + i] === 1;
+    };
+  };
   for (const z of levels) {
+    if (exact) {
+      // exact: offset of the mesh slice at this level by the tool radius, then the same keep filter
+      try {
+        const R = ctx.tool.diameter / 2 + (q.radialLeave || 0);
+        const lvl = [];
+        for (const l of exactLoops(ctx, z - (q.axialLeave || 0) + 1e-3, R, false)) {
+          const pts = orientExact(l.pts, climb);
+          for (const r of clipPolyline(densify(pts, g.res * 0.5, true), keepX || (keepX = nearOk()), true)) lvl.push(r);
+        }
+        for (const r of lvl) {
+          let p3;
+          if (rampMode && r.closed && zPrev != null) {
+            const L = polyLength([...r.pts, r.pts[0]]);
+            let s = 0;
+            p3 = r.pts.map((p, i) => { if (i) s += Math.hypot(p[0] - r.pts[i - 1][0], p[1] - r.pts[i - 1][1]); const zz = zPrev + (z - zPrev) * (s / L); return [p[0], p[1], Math.max(zz, fp.zAt(p[0], p[1]))]; });
+          } else p3 = with3(r.pts, z);
+          passes.push({ pts: simplify(p3, EXACT_SIMPLIFY), closed: r.closed && !rampMode, entry: 'plunge', zTop: z, level: z });
+        }
+        zPrev = z;
+        continue;
+      } catch (e) {
+        if (passes.length) throw e;
+        exact = false; ctx.warn.push('Exact outline failed (' + e.message + '); used the grid method');
+      }
+    }
     // waterline = boundary of the region where the tool at height z would touch the part,
     // traced on a distance field so vertical walls between grid nodes are handled safely
     for (let k = 0; k < mask.length; k++) mask[k] = g.data[k] > z + 1e-6 ? 1 : 0;

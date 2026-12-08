@@ -8,6 +8,55 @@ import { runStrategy, resolveParams } from '../public/js/cam/strategies.js';
 import { link, orderPasses } from '../public/js/cam/link.js';
 import { OPS, opDefaults } from '../public/js/ops.js';
 
+// Exact, heightmap-free check for flat/bull end mills: how far (mm, horizontally) the tool's footprint reaches into
+// mesh material that is above the tool's flat bottom. Brute force over the triangles near the tool (spatial hash).
+function intrusionMeter(T, bounds) {
+  const cs = 4, nxc = Math.ceil((bounds.xmax - bounds.xmin) / cs) + 1, nyc = Math.ceil((bounds.ymax - bounds.ymin) / cs) + 1;
+  const cells = Array.from({ length: nxc * nyc }, () => []);
+  const nt = T.length / 9, zmax = new Float32Array(nt);
+  for (let t = 0; t < nt; t++) {
+    const o = t * 9;
+    zmax[t] = Math.max(T[o + 2], T[o + 5], T[o + 8]);
+    const i0 = Math.floor((Math.min(T[o], T[o + 3], T[o + 6]) - bounds.xmin) / cs), i1 = Math.floor((Math.max(T[o], T[o + 3], T[o + 6]) - bounds.xmin) / cs);
+    const j0 = Math.floor((Math.min(T[o + 1], T[o + 4], T[o + 7]) - bounds.ymin) / cs), j1 = Math.floor((Math.max(T[o + 1], T[o + 4], T[o + 7]) - bounds.ymin) / cs);
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) cells[j * nxc + i].push(t);
+  }
+  const stamp = new Int32Array(nt); let tick = 0;
+  const segDist = (px, py, ax, ay, bx, by) => {
+    const dx = bx - ax, dy = by - ay, L = dx * dx + dy * dy;
+    const u = L > 0 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / L)) : 0;
+    return Math.hypot(px - ax - u * dx, py - ay - u * dy);
+  };
+  // returns R - (distance from (x,y) to the part of the mesh above zc), if positive
+  return (x, y, zc, R) => {
+    tick++;
+    let worst = 0;
+    const i0 = Math.floor((x - R - bounds.xmin) / cs), i1 = Math.floor((x + R - bounds.xmin) / cs);
+    const j0 = Math.floor((y - R - bounds.ymin) / cs), j1 = Math.floor((y + R - bounds.ymin) / cs);
+    for (let j = Math.max(0, j0); j <= Math.min(nyc - 1, j1); j++) for (let i = Math.max(0, i0); i <= Math.min(nxc - 1, i1); i++) {
+      for (const t of cells[j * nxc + i]) {
+        if (stamp[t] === tick || zmax[t] <= zc) continue;
+        stamp[t] = tick;
+        const o = t * 9, poly = [];
+        for (let k = 0; k < 3; k++) { // clip to z >= zc
+          const a = o + k * 3, b = o + ((k + 1) % 3) * 3, za = T[a + 2], zb = T[b + 2];
+          if (za >= zc) poly.push([T[a], T[a + 1]]);
+          if ((za >= zc) !== (zb >= zc)) { const f = (zc - za) / (zb - za); poly.push([T[a] + f * (T[b] - T[a]), T[a + 1] + f * (T[b + 1] - T[a + 1])]); }
+        }
+        if (poly.length < 2) continue;
+        let d = Infinity, inside = false;
+        for (let k = 0; k < poly.length; k++) { const a = poly[k], b = poly[(k + 1) % poly.length]; d = Math.min(d, segDist(x, y, a[0], a[1], b[0], b[1])); }
+        if (poly.length >= 3) { // point in polygon
+          for (let k = 0, m = poly.length - 1; k < poly.length; m = k++) { const a = poly[k], b = poly[m]; if ((a[1] > y) !== (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0]) inside = !inside; }
+        }
+        if (inside) d = 0;
+        if (R - d > worst) worst = R - d;
+      }
+    }
+    return worst;
+  };
+}
+
 let fail = 0;
 for (const [name, file] of [['sample', '../samples/demo-part.stl'], ['demo', '../assets/demo/circle-diamond-square.stl']]) {
   const buf = fs.readFileSync(new URL(file, import.meta.url));
@@ -24,13 +73,18 @@ for (const [name, file] of [['sample', '../samples/demo-part.stl'], ['demo', '..
 
   // Ops that intentionally cut into the part model (edges/holes features) are excluded.
   const skip = new Set(['drill', 'bore', 'circular', 'thread', 'chamfer2d', 'engrave', 'vcarve', 'slot', 'trace', 'project']);
-  for (const type of Object.keys(OPS)) {
-    if (skip.has(type)) continue;
-    const tool = tools[OPS[type].tools.find(t => tools[t]) || 'flat'];
+  // every op with its first listed tool, plus flat/bull runs of the ops that use exact mesh slicing + offset
+  const cases = Object.keys(OPS).filter(t => !skip.has(t)).map(t => [t, OPS[t].tools.find(k => tools[k]) || 'flat']);
+  for (const extra of [['contour', 'flat'], ['ramp', 'flat'], ['contour2d', 'bull']]) if (!cases.some(c => c[0] === extra[0] && c[1] === extra[1])) cases.push(extra);
+  for (const [type, toolKey] of cases) {
+    const tool = tools[toolKey];
+    const exact = (toolKey === 'flat' && ['contour2d', 'contour', 'ramp'].includes(type)) || (toolKey === 'bull' && type === 'contour2d');
     const { q, warn } = resolveParams(type, opDefaults(type), tool, machine);
     const margin = tool.diameter / 2 + 3;
     const H = buildHeightmap(T, { xmin: stock.xmin - margin, ymin: stock.ymin - margin, xmax: stock.xmax + margin, ymax: stock.ymax + margin }, 0.2);
+    const t0 = performance.now();
     const out = runStrategy(type, { H, tool, q, stock, part, warn, tris: T });
+    const genMs = performance.now() - t0;
     const passes = out.ordered === 'nn' ? orderPasses(out.passes, [0, 0]) : out.passes;
     const moves = out.moves || link(passes.filter(p => p.pts.length >= 2), { safeZ: stock.zmax + 10, retractZ: stock.zmax + 4, cl: out.cl, stayDown: out.stayDown, rampAngle: 3, maxStep: q.stepdown });
     // independent exact check: tool surface vs every fine heightmap node under the footprint
@@ -50,22 +104,29 @@ for (const [name, file] of [['sample', '../samples/demo-part.stl'], ['demo', '..
       }
       return w;
     };
+    const meter = exact ? intrusionMeter(T, part) : null;
+    if (meter && name === 'demo' && toolKey === 'flat' && type === 'contour2d') { // the meter itself must see a tool 0.1 mm into the square plate's wall
+      const probe = meter(part.xmin - 2.9, 0, -2, 3);
+      if (Math.abs(probe - 0.1) > 0.01) { fail++; console.log('FAIL intrusion meter self-check', probe); }
+    }
+    const rc = toolKey === 'bull' ? tool.cornerRadius : 0;
     let worst = 0, at = null, prev = null;
     for (const m of moves) {
       if (prev && (m.z < part.zmax || prev.z < part.zmax)) {
-        const L = Math.hypot(m.x - prev.x, m.y - prev.y), steps = Math.max(1, Math.ceil(L / 0.25));
+        const L = Math.hypot(m.x - prev.x, m.y - prev.y), steps = Math.max(1, Math.ceil(L / (exact ? 0.5 : 0.25)));
         for (let s = 0; s <= steps; s++) {
           const t = s / steps, x = prev.x + (m.x - prev.x) * t, y = prev.y + (m.y - prev.y) * t, z = prev.z + (m.z - prev.z) * t;
-          const d = depthAt(x, y, z);
+          const d = exact ? meter(x, y, z + 0.005 + rc, R) : depthAt(x, y, z);
           if (d > worst) { worst = d; at = [x.toFixed(2), y.toFixed(2), z.toFixed(2), m.t]; }
         }
       }
       prev = m;
     }
-    const tol = 0.2 + 0.05; // heightmap grid used by the op (0.2) + finer check grid
+    // grid ops: heightmap grid used by the op (0.2) + finer check grid; exact (mesh slice + offset) ops: 0.02
+    const tol = exact ? 0.02 : 0.2 + 0.05;
     const ok = worst <= tol;
     if (!ok) fail++;
-    console.log(`${name} ${type.padEnd(14)} ${ok ? 'ok   ' : 'GOUGE'} worst=${worst.toFixed(3)} mm ${ok ? '' : 'at ' + JSON.stringify(at)}`);
+    console.log(`${name} ${(type + (exact ? ' [exact ' + toolKey + ']' : '')).padEnd(26)} ${ok ? 'ok   ' : 'GOUGE'} worst=${worst.toFixed(3)} mm (limit ${tol}) ${genMs.toFixed(0)} ms ${ok ? '' : 'at ' + JSON.stringify(at)}`);
   }
 
   if (name === 'demo') {
