@@ -338,18 +338,20 @@ function fitCircle(pts) {
 // A grid contour loop that is really a circle (round boss or hole) is replaced by an exact circle
 // at the true offset, measured from the part mesh, so round features come out round and to size.
 // Returns null when the loop is not a circle (it is then used as is).
-function trueCircle(pts, ctx, bottom, off, tolerance) {
+function trueCircle(pts, ctx, bottom, off, tolerance, level = null) {
   const g = ctx.H;
   if (!ctx.tris || pts.length < 16) return null;
   const c = fitCircle(pts);
   if (!c || c.r < g.res * 4 || c.err > Math.max(g.res, 0.02)) return null;
   // material inside the loop = boss (cut outside it); otherwise a hole (cut inside it)
   // (sampled just past the wall on each side, since a round boss can have a hole in its middle)
+  // (in a waterline only material above the level counts)
+  const zMat = level != null ? level : bottom;
   let inside = 0, outside = 0;
   for (let k = 0; k < 16; k++) {
     const a = k * Math.PI / 8, ca = Math.cos(a), sa = Math.sin(a), ri = c.r - off - g.res * 2, ro = c.r + off + g.res * 2;
-    if (ri > 0 && sample(g, c.cx + ri * ca, c.cy + ri * sa) > bottom + 1e-3) inside++;
-    if (sample(g, c.cx + ro * ca, c.cy + ro * sa) > bottom + 1e-3) outside++;
+    if (ri > 0 && sample(g, c.cx + ri * ca, c.cy + ri * sa) > zMat + 1e-3) inside++;
+    if (sample(g, c.cx + ro * ca, c.cy + ro * sa) > zMat + 1e-3) outside++;
   }
   if (inside === outside) return null;
   const boss = inside > outside;
@@ -357,16 +359,18 @@ function trueCircle(pts, ctx, bottom, off, tolerance) {
   if (rGuess <= 0) return null;
   // mesh vertices on that circle give its true radius
   const T = ctx.tris, band = Math.max(g.res * 3, 0.3);
-  let cnt = 0, rmin = Infinity, rmax = 0;
+  let cnt = 0, rmin = Infinity, rmax = 0, wBelow = false, wAbove = false;
   const angles = new Set();
   for (let i = 0; i < T.length; i += 3) {
-    if (T[i + 2] <= bottom + 1e-3) continue;
+    if (level == null && T[i + 2] <= bottom + 1e-3) continue; // (a waterline wall may end on the bottom)
     const d = Math.hypot(T[i] - c.cx, T[i + 1] - c.cy);
     if (Math.abs(d - rGuess) > band) continue;
+    if (level != null) { if (T[i + 2] <= level + 0.02) wBelow = true; if (T[i + 2] >= level - 0.02) wAbove = true; }
     cnt++; rmin = Math.min(rmin, d); rmax = Math.max(rmax, d);
     angles.add(Math.round(Math.atan2(T[i + 1] - c.cy, T[i] - c.cx) * 36 / Math.PI));
   }
   // need vertices all the way round and all at one radius
+  if (level != null && !(wBelow && wAbove)) return null; // the wall must span this level
   if (cnt < 8 || angles.size < 24 || rmax - rmin > Math.max(g.res, 0.05)) return null;
   // facets of a tessellated hole sit inside the vertex circle by the chord sagitta
   const nSeg = Math.max(8, angles.size);
@@ -528,7 +532,7 @@ function drill(ctx) {
 }
 
 function helixPts(cx, cy, r, z0, z1, pitch, ccw = true, a0 = 0) {
-  const revs = Math.max(1e-3, Math.abs(z0 - z1) / pitch);
+  const revs = z0 === z1 ? 1 : Math.max(1e-3, Math.abs(z0 - z1) / pitch);
   const n = Math.max(24, Math.ceil(revs * 72));
   const pts = [];
   for (let s = 0; s <= n; s++) {
@@ -690,8 +694,20 @@ function waterline(ctx, fp, levels, slopeMin, slopeMax, rampMode) {
     const D = distanceTo(mask, g.nx, g.ny, g.res);
     const fD = (x, y) => sampleArr(D, g, x, y);
     for (const c of isoLoops(D, g, g.res * 0.5, g.res * 3)) {
-      const pts = orient(c.pts, fD, false, climb);
-      const runs = clipPolyline(densify(pts, g.res * 0.5, c.closed), keep, c.closed);
+      let pts = orient(c.pts, fD, false, climb);
+      let runs = clipPolyline(densify(pts, g.res * 0.5, c.closed), keep, c.closed);
+      // round walls: replace a closed grid loop that survives the filter by an exact circle
+      // (trueCircle never returns one inside the true offset)
+      if (c.closed && ctx.tool.type !== 'ball') {
+        const ex = trueCircle(c.pts, ctx, ctx.part.zmin, ctx.tool.diameter / 2 + (q.radialLeave || 0), q.tolerance, z);
+        if (ex) {
+          const dense = densify(orient(ex, fD, false, climb), g.res * 0.5, true);
+          const kept = runs.reduce((a, r) => a + r.pts.length, 0);
+          const orig = densify(pts, g.res * 0.5, true).length;
+          if (kept >= orig * 0.5 && dense.every(p => inRect(stock, p[0], p[1], ctx.tool.diameter / 2))) runs = [{ pts: dense, closed: true }];
+          else if (!kept) runs = [];
+        }
+      }
       for (const r of runs) {
         let p3;
         if (rampMode && r.closed && zPrev != null) {

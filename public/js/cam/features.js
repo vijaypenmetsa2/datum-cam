@@ -58,6 +58,8 @@ export function detectHoles(h, partBounds) {
       let zb, through = false;
       if (!ring.length || negs > ring.length) { zb = partBounds.zmin; through = true; }
       else { ring.sort((a, b) => a - b); zb = ring[Math.floor(ring.length / 2)]; }
+      // a rim loop with no floor below it (e.g. a boss edge around a real hole) is not a hole
+      if (lv - zb < 0.05) continue;
       const dia = Math.round(r * 2 * 100) / 100;
       const dup = holes.find(o => Math.hypot(o.x - cx, o.y - cy) < 0.3 && Math.abs(o.diameter - dia) < 0.3);
       if (dup) { if (lv > dup.top) dup.top = lv; continue; }

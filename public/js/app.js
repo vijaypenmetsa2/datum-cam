@@ -26,7 +26,7 @@ const state = {
   provider: 'claude',
   machine: { name: 'Generic CNC router', units: 'mm', upAxis: 'Z', envelope: { min: [0, 0, 0], max: [800, 800, 100] }, tableZ: 0, placement: [50, 50], showModel: true, limits: { ...DEFAULT_LIMITS }, ai: null, modelName: null,
     rigidity: 'hobby', accel: { x: 500, y: 500, z: 200 }, junction: 0.01, timeFactor: 1 },
-  settings: { trimAir: true, safeMode: false, autoFix: true, fixtureClearance: 3, toolChange: 'pause', probe: { x: 0, y: 0, plate: 15, feed: 100, depth: 30 } },
+  settings: { trimAir: true, safeMode: false, autoFix: true, deburr: false, fixtureClearance: 3, toolChange: 'pause', probe: { x: 0, y: 0, plate: 15, feed: 100, depth: 30 } },
   cutLog: {},
   fixtures: [],
   part: null,
@@ -326,6 +326,25 @@ const RIBBON_TABS = {
   ],
 };
 let ribbonTab = 'Milling';
+function setupRibbonScroll() {
+  const r = $('#ribbon'), L = $('#ribL'), R = $('#ribR'); if (!r || !L || !R) return;
+  const upd = () => {
+    const max = r.scrollWidth - r.clientWidth;
+    L.classList.toggle('hidden', r.scrollLeft <= 1);
+    R.classList.toggle('hidden', max <= 1 || r.scrollLeft >= max - 1);
+  };
+  r.addEventListener('scroll', upd, { passive: true });
+  r.addEventListener('wheel', e => {
+    if (r.scrollWidth <= r.clientWidth || Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
+    e.preventDefault(); r.scrollLeft += e.deltaY;
+  }, { passive: false });
+  L.onclick = () => r.scrollBy({ left: -r.clientWidth * 0.6, behavior: 'smooth' });
+  R.onclick = () => r.scrollBy({ left: r.clientWidth * 0.6, behavior: 'smooth' });
+  new ResizeObserver(upd).observe(r);
+  new MutationObserver(upd).observe(r, { childList: true, subtree: true });
+  window.addEventListener('resize', upd);
+  upd();
+}
 function buildRibbon() {
   const r = $('#ribbon');
   r.innerHTML = `<div class="ws-btn" title="Workspace">${icon('drill', 24)}<b>Manufacture</b><small>Workspace</small></div>
@@ -1532,6 +1551,7 @@ function openPlanDialog() {
         <label>Material</label><select id="aMat">${Object.keys(MATERIALS).map(m => `<option ${m === state.material ? 'selected' : ''}>${m}</option>`).join('')}</select>
         <label>Goal</label><select id="aQ"><option>Standard (rough + finish)</option><option>Fine finish (extra finishing passes)</option><option>Fast / roughing only</option><option>Production (cycle time first)</option></select>
         <label>Existing operations</label><select id="aRep"><option value="replace">Replace them</option><option value="append">Keep and append</option></select>
+        <label>Deburr / chamfer edges</label><label class="chk"><input type="checkbox" id="aDeburr" ${state.settings.deburr ? 'checked' : ''} /> Add chamfer passes on edges</label>
         <label class="wide">Anything the AI should know</label><textarea id="aNotes" class="wide" rows="3" placeholder="e.g. held in a vise, no tabs needed, cosmetic top surface"></textarea>
       </div>
       <div class="ai-card"><p>${icon('ai', 15)} ${aiName()} looks at your part, its holes/pockets/flat areas, your tools and your machine's limits, then picks the operations. Datum CAM computes the exact toolpaths, keeps every cut inside your machine's limits, and lets the AI fix anything that fails.</p></div>`,
@@ -1540,13 +1560,14 @@ function openPlanDialog() {
   dlg.querySelector('#aCancel').onclick = closeModal;
   dlg.querySelector('#aRun').onclick = () => {
     state.material = dlg.querySelector('#aMat').value;
-    const opts = { quality: dlg.querySelector('#aQ').value, notes: dlg.querySelector('#aNotes').value, mode: dlg.querySelector('#aRep').value };
+    const opts = { quality: dlg.querySelector('#aQ').value, notes: dlg.querySelector('#aNotes').value, mode: dlg.querySelector('#aRep').value, deburr: dlg.querySelector('#aDeburr').checked };
+    state.settings.deburr = opts.deburr; persistSoon();
     closeModal();
     runPlan(opts);
   };
 }
 
-async function runPlan({ quality, notes, mode }) {
+async function runPlan({ quality, notes, mode, deburr = !!state.settings.deburr }) {
   const panel = new TaskPanel('Datum CAM is generating your toolpaths');
   try {
     panel.phase('Analysing the part', { from: 0, to: 0.04, expectedMs: 2500 });
@@ -1560,7 +1581,7 @@ async function runPlan({ quality, notes, mode }) {
     panel.status('Sent 4 views + feature analysis + your tools and machine limits');
     const r = await runAI(panel, {
       kind: 'plan', images: shots, label: `${aiName()} is planning the toolpaths`,
-      prompt: planPrompt({ summary, material: state.material, machine: { ...state.machine.limits, stiffness: RIGIDITY[state.machine.rigidity]?.name, safeFirstCut: !!state.settings.safeMode }, tools: state.tools, quality, stock: stockBox(),
+      prompt: planPrompt({ summary, material: state.material, machine: { ...state.machine.limits, stiffness: RIGIDITY[state.machine.rigidity]?.name, safeFirstCut: !!state.settings.safeMode }, tools: state.tools, quality, deburr, stock: stockBox(),
         notes: [notes, fixtureBoxes().length ? `Clamps / keep-out zones (part coordinates, toolpaths must stay clear): ${JSON.stringify(fixtureBoxes().map(f => ({ kind: f.kind, x: [+f.xmin.toFixed(1), +f.xmax.toFixed(1)], y: [+f.ymin.toFixed(1), +f.ymax.toFixed(1)], top: +f.ztop.toFixed(1) })))}` : ''].filter(Boolean).join(String.fromCharCode(10)) }),
     });
     const plan = r.json;
@@ -1568,7 +1589,7 @@ async function runPlan({ quality, notes, mode }) {
     if (!plan?.operations) throw new Error('The AI did not return a usable plan. Try again or switch AI.');
     panel.status(`Plan received: ${plan.operations.length} operations`, 'ok');
     if (panel.cancelled) return;
-    applyPlanOps(plan, mode);
+    applyPlanOps(plan, mode, { deburr });
     const total = await generateAll(panel);
     if (panel.cancelled) { toast('Stopped — some toolpaths were not generated', 'warn'); return; }
     panel.close();
@@ -1580,13 +1601,14 @@ async function runPlan({ quality, notes, mode }) {
   }
 }
 
-function applyPlanOps(plan, mode) {
+function applyPlanOps(plan, mode, { deburr = !!state.settings.deburr } = {}) {
   state.lastPlan = plan;
   const idMap = addToolsFrom(plan.newTools);
   if (mode === 'replace') { for (const op of state.ops) viewer.removeToolpath(op.id); state.ops = []; }
   const added = [];
   for (const o of plan.operations) {
     if (!OPS[o.type]) continue;
+    if (o.type === 'chamfer2d' && !deburr) continue;
     const toolId = idMap[o.toolId] || (toolById(o.toolId) ? o.toolId : null) || state.tools.find(t => t.number === Number(String(o.toolId).replace(/\D/g, '')))?.id;
     const op = addOp(o.type, { name: o.name, toolId, params: cleanParams(o.type, o.params), feeds: o.feeds, reason: o.reason, noSelect: true, noGenerate: true });
     if (op) added.push(op);
@@ -1689,14 +1711,14 @@ async function sendChat(text) {
     panel.close();
     const j = r.json;
     if (!j) { addChat('ai', r.text); return; }
-    const { done } = applyActions(j.actions || []);
+    const { done } = applyActions(j.actions || [], { allowChamfer: /chamfer|deburr|bevel/i.test(text) });
     addChat('ai', j.reply || '(no reply)', done.length ? '✓ ' + done.join(' · ') : '');
   } catch (e) {
     panel.close();
     addChat('sys', e.cancelled ? 'Stopped.' : 'Error: ' + e.message);
   }
 }
-function applyActions(actions, { generate = true } = {}) {
+function applyActions(actions, { generate = true, allowChamfer = false } = {}) {
   const done = [];
   const touched = new Set();
   const idMap = {};
@@ -1712,6 +1734,7 @@ function applyActions(actions, { generate = true } = {}) {
         if (a.feeds) op.feeds = { ...op.feeds, ...a.feeds };
         touched.add(op); done.push(`updated ${op.name}`);
       } else if (a.action === 'add' && a.op && OPS[a.op.type]) {
+        if (a.op.type === 'chamfer2d' && !state.settings.deburr && !allowChamfer) continue;
         const op = addOp(a.op.type, { ...a.op, toolId: tid(a.op.toolId), params: cleanParams(a.op.type, a.op.params), after: a.after, noSelect: true, noGenerate: true });
         if (op) { touched.add(op); done.push(`added ${op.name}`); }
       } else if (a.action === 'delete') { const op = opById(a.id); if (op) { deleteOp(op.id); touched.delete(op); done.push(`deleted ${op.name}`); } }
@@ -2048,6 +2071,7 @@ function openSettings(section) {
         <label>Appearance</label><select data-s="theme">${opt('auto', state.theme, 'Follow Windows')}${opt('light', state.theme, 'Light')}${opt('dark', state.theme, 'Dark')}</select>
         <label>AI provider</label><select data-s="provider">${opt('claude', state.provider, 'Claude')}${opt('codex', state.provider, 'ChatGPT')}</select>
         <label>AI fixes failed operations automatically</label><input type="checkbox" data-s="autoFix" ${s.autoFix !== false ? 'checked' : ''} />
+        <label>Deburr / chamfer edges<small>Let the AI add chamfer passes (off: only when you ask)</small></label><input type="checkbox" data-s="deburr" ${s.deburr ? 'checked' : ''} />
         <label>Skip cuts in the air<small>Removes passes that never touch material (uses the stock left by earlier operations)</small></label><input type="checkbox" data-s="trimAir" ${s.trimAir !== false ? 'checked' : ''} />
         <label>Clamp clearance<small>Extra distance kept from clamps and keep-out zones</small></label><div class="unit"><input data-s="fixtureClearance" value="${s.fixtureClearance}" /><span>mm</span></div>
       </div><p class="muted-p">🔒 Everything — projects, parts, tools — is stored on this computer and works offline. Only the AI features use the internet, through your own Claude / ChatGPT login.</p></section>
@@ -2826,7 +2850,7 @@ document.addEventListener('keydown', e => {
 });
 
 // ------------------------------------------------------------------ boot
-buildRibbon();
+buildRibbon(); setupRibbonScroll();
 applyTheme();
 renderTree(); renderProps(); refreshScene();
 await restore();

@@ -370,9 +370,15 @@ export function slopeDeg(g) {
   const out = new Float32Array(nx * ny);
   for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
     const k = j * nx + i, z = data[k];
-    if (z <= NEG) { out[k] = 0; continue; }
-    const zl = i > 0 && data[k - 1] > NEG ? data[k - 1] : z, zr = i < nx - 1 && data[k + 1] > NEG ? data[k + 1] : z;
-    const zd = j > 0 && data[k - nx] > NEG ? data[k - nx] : z, zu = j < ny - 1 && data[k + nx] > NEG ? data[k + nx] : z;
+    if (z <= NEG) {
+      // an empty cell beside material is the foot of a vertical wall
+      out[k] = (i > 0 && data[k - 1] > NEG) || (i < nx - 1 && data[k + 1] > NEG) || (j > 0 && data[k - nx] > NEG) || (j < ny - 1 && data[k + nx] > NEG) ? 90 : 0;
+      continue;
+    }
+    // next to an empty (NEG) cell the part edge is a vertical wall (e.g. a through hole)
+    if ((i > 0 && data[k - 1] <= NEG) || (i < nx - 1 && data[k + 1] <= NEG) || (j > 0 && data[k - nx] <= NEG) || (j < ny - 1 && data[k + nx] <= NEG)) { out[k] = 90; continue; }
+    const zl = i > 0 ? data[k - 1] : z, zr = i < nx - 1 ? data[k + 1] : z;
+    const zd = j > 0 ? data[k - nx] : z, zu = j < ny - 1 ? data[k + nx] : z;
     const gx = (zr - zl) / (2 * res), gy = (zu - zd) / (2 * res);
     out[k] = Math.atan(Math.hypot(gx, gy)) * 180 / Math.PI;
   }

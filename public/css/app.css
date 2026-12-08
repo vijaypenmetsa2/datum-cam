@@ -83,7 +83,8 @@ input[type=checkbox], input[type=range] { accent-color: var(--accent); }
 .ptab .px:hover { background: var(--app-hover); color: var(--text); }
 .ptab-add { background: transparent; border: none; color: var(--muted); width: 26px; height: 26px; padding: 0; margin: 0 0 2px 4px; align-self: flex-end; justify-content: center; border-radius: var(--r-sm); }
 .ptab-add:hover { background: var(--app-hover); color: var(--app-bar-text); }
-.top-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.top-actions { display: flex; align-items: center; gap: 6px; flex: none; min-width: max-content; }
+.top-actions > * { flex: none; }
 .top-actions button.ghost { color: var(--app-bar-text); opacity: .8; }
 .provider { display: flex; background: var(--heading); border: 1px solid var(--app-sep); border-radius: var(--r-sm); padding: 1px; }
 .provider button { background: transparent; border: none; border-radius: 3px; padding: 2px 9px; color: var(--muted); font-size: 11.5px; }
@@ -101,8 +102,17 @@ input[type=checkbox], input[type=range] { accent-color: var(--accent); }
 .u-empty { font-size: 11px; color: var(--dim); }
 
 /* ---------- ribbon: workspace button + tabs + groups */
-.ribbon { flex: none; display: flex; background: var(--toolbar); border-bottom: 1px solid var(--line); min-height: 92px; overflow-x: auto; scrollbar-width: none; }
-.ribbon::-webkit-scrollbar { display: none; }
+.ribbon { flex: none; display: flex; background: var(--toolbar); border-bottom: 1px solid var(--line); min-height: 92px; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.ribbon::-webkit-scrollbar { height: 6px; }
+.ribbon::-webkit-scrollbar-track { background: transparent; }
+.ribbon::-webkit-scrollbar-thumb { background: var(--line); border-radius: 3px; }
+.ribbon::-webkit-scrollbar-thumb:hover { background: var(--muted); }
+.ribbon-wrap { position: relative; flex: none; min-width: 0; }
+.rib-arrow { position: absolute; top: 0; bottom: 6px; width: 28px; padding: 0; border: none; border-radius: 0; color: var(--text); font-size: 22px; line-height: 1; z-index: 5; cursor: pointer; display: flex; align-items: center; justify-content: center; }
+.rib-arrow.hidden { display: none; }
+.rib-arrow.left { left: 0; background: linear-gradient(to right, var(--toolbar) 55%, transparent); justify-content: flex-start; padding-left: 4px; }
+.rib-arrow.right { right: 0; background: linear-gradient(to left, var(--toolbar) 55%, transparent); justify-content: flex-end; padding-right: 4px; }
+.rib-arrow:hover { color: var(--accent); }
 .ws-btn { flex: none; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; padding: 0 14px; border-right: 1px solid var(--line); cursor: default; }
 .ws-btn .ic { color: var(--accent); }
 .ws-btn b { font-size: 12px; font-weight: 600; }
