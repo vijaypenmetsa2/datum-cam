@@ -6,12 +6,14 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { DEFAULT_TOOLS, TOOL_TYPES, MATERIALS, RIGIDITY, calcFeeds, clampFeeds, toolLabel } from './tools.js';
 import { POSTS, postProcess, estimateTime, bounds as moveBounds } from './post.js';
 import { StockSim, Timeline } from './sim.js';
-import { aiStatus, askAI, streamAI, machinePrompt, machineDescribePrompt, planPrompt, chatPrompt, fixPrompt } from './ai.js';
+import { aiStatus, askAI, streamAI, machinePrompt, machineDescribePrompt, machinePhotoPrompt, planPrompt, chatPrompt, fixPrompt } from './ai.js';
 import { buildHeightmap, sample, NEG } from './cam/field.js';
 import { icon } from './icons.js';
 import * as store from './store.js';
 import * as nc from './ncsender.js';
 import { smartOrder, findThinWalls, toolChanges } from './order.js';
+import { initUpdater } from './updater.js';
+import { buildMachine, normalizeSpec, specFromNumbers, envelopeOf, gantryClearanceIssue } from './machinemodel.js';
 import { sliceAbove, offsetRegion, SCALE as SLICE_SCALE } from './cam/slice.js';
 
 const $ = s => document.querySelector(s);
@@ -27,7 +29,7 @@ document.querySelectorAll('button').forEach(b => { b.innerHTML = b.innerHTML.rep
 const DEFAULT_LIMITS = { maxFeedXY: 5000, maxFeedZ: 1500, rapid: 5000, minRPM: 8000, maxRPM: 24000, maxDOC: 3, maxDOCxD: 1, maxWOC: 6, maxSlotDepth: 1.5, maxSlotDepthxD: 0.5, maxToolDiameter: 12.7, controller: 'grbl' };
 const state = {
   provider: 'claude',
-  machine: { name: 'Generic CNC router', units: 'mm', upAxis: 'Z', envelope: { min: [0, 0, 0], max: [800, 800, 100] }, tableZ: 0, placement: [50, 50], showModel: true, limits: { ...DEFAULT_LIMITS }, ai: null, modelName: null,
+  machine: { name: 'Generic CNC router', units: 'mm', upAxis: 'Z', envelope: { min: [0, 0, 0], max: [800, 800, 100] }, tableZ: 0, placement: [50, 50], showModel: true, limits: { ...DEFAULT_LIMITS }, ai: null, modelName: null, simpleModel: null, modelSource: 'simple',
     rigidity: 'hobby', accel: { x: 500, y: 500, z: 200 }, junction: 0.01, timeFactor: 1 },
   settings: { smartOrder: true, trimAir: true, safeMode: false, autoFix: true, deburr: false, fixtureClearance: 3, toolChange: 'pause', probe: { x: 0, y: 0, plate: 15, feed: 100, depth: 30 }, ncsender: { enabled: false, host: 'localhost', port: 8090 } },
   cutLog: {},
@@ -169,6 +171,7 @@ async function restore() {
       : (k === 'models' || k === 'settings') ? { ...state[k], ...g[k], ...(k === 'settings' ? { probe: { ...state.settings.probe, ...(g[k].probe || {}) }, ncsender: { ...state.settings.ncsender, ...(g[k].ncsender || {}) } } : {}) } : g[k];
     const mf = await store.get('machineFile');
     if (mf) await loadMachineFile(new File([mf.blob], mf.name), { keepSettings: true, silent: true });
+    else if (useSimpleModel()) buildMachineObject();
     let p = JSON.parse(localStorage.getItem('datum.projects') || 'null');
     if (!p || !p.list?.length) {
       const id = uid();
@@ -713,7 +716,7 @@ function setupChanged() {
 // ------------------------------------------------------------------ scene
 function refreshScene() {
   const sb = stockBox();
-  viewer.setStock(sb, state.view.stock);
+  viewer.setStock(sb, state.view.stock && !sim); // the sim mesh replaces the stock box while simulating (no coplanar see-through fill)
   viewer.setWCS(wcsPoint());
   viewer.setFixtures(fixtureBoxes());
   viewer.setMachineOffset(machineOffset());
@@ -1075,7 +1078,8 @@ function updateTotals() {
   $('#cycleTime').innerHTML = done.length ? `<b class="ct">Total cycle time ${fmtTime(total)}</b> · ${done.length}/${state.ops.length} ops · ${totalTime().toolChanges} tool change(s)` : '';
   // envelope check
   const el = $('#envCheck');
-  if (!done.length) { el.textContent = ''; return; }
+  const gc = clearanceIssue(), gcHtml = gc ? `<span class="bad-txt">✗ Part is too tall to fit under the gantry by ${gc.overBy.toFixed(1)} mm</span>` : '';
+  if (!done.length) { el.innerHTML = gcHtml; return; }
   const off = machineOffset(), e = state.machine.envelope;
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
   for (const o of done) for (let a = 0; a < 3; a++) { min[a] = Math.min(min[a], o.stats.bounds.min[a]); max[a] = Math.max(max[a], o.stats.bounds.max[a]); }
@@ -1086,6 +1090,15 @@ function updateTotals() {
     if (hi > e.max[a] + 1e-3) bad.push(`${ax}+ by ${(hi - e.max[a]).toFixed(1)}`);
   });
   el.innerHTML = bad.length ? `<span class="bad-txt">✗ Outside machine envelope: ${bad.join(', ')} mm</span>` : '<span class="ok-txt">✓ Toolpaths fit machine envelope</span>';
+  if (gcHtml) el.innerHTML += '<br>' + gcHtml;
+}
+// Highest point of stock/clamps in machine coords vs. the bottom of the gantry beam (simple model only).
+function clearanceIssue() {
+  const spec = state.machine.simpleModel, sb = stockBox();
+  if (!spec || !sb) return null;
+  let top = sb.zmax;
+  for (const f of fixtureBoxes()) top = Math.max(top, f.ztop);
+  return gantryClearanceIssue(spec, top - machineOffset().z);
 }
 
 // ------------------------------------------------------------------ simulation
@@ -1148,6 +1161,11 @@ function startSim(only) {
   };
   sim.raf = requestAnimationFrame(tick);
 }
+// Tool tip in setup coords -> tool + (if there is a simple machine model) the moving machine axes.
+function simMove(p) {
+  viewer.moveTool(p[0], p[1], p[2]);
+  if (useSimpleModel()) { const o = machineOffset(); viewer.poseMachine(p[0] - o.x, p[1] - o.y, p[2] - o.z); }
+}
 function advanceSim(t) {
   const { tl, ss } = sim;
   if (t < sim.tDone) { ss.reset(); sim.idx = 0; sim.ei = -1; }
@@ -1161,11 +1179,11 @@ function advanceSim(t) {
       const f = (t - s.t0) / Math.max(1e-9, s.t1 - s.t0);
       const p = [s.a[0] + (s.b[0] - s.a[0]) * f, s.a[1] + (s.b[1] - s.a[1]) * f, s.a[2] + (s.b[2] - s.a[2]) * f];
       if (s.cut) ss.segment(s.a, p);
-      viewer.moveTool(...p);
+      simMove(p);
       break;
     }
     if (s.cut) { simChecks(s, tl.entries[s.ei]); ss.segment(s.a, s.b); }
-    viewer.moveTool(...s.b);
+    simMove(s.b);
     sim.idx++;
   }
   sim.tDone = t;
@@ -1214,7 +1232,7 @@ function finishSimReport() {
 function stopSim() {
   if (!sim) return;
   cancelAnimationFrame(sim.raf);
-  viewer.setSimMesh(null); viewer.hideTool();
+  viewer.setSimMesh(null); viewer.hideTool(); viewer.parkMachine();
   sim = null;
   $('#simbar').classList.remove('on');
   if (state._viewBefore) { Object.assign(state.view, state._viewBefore); state._viewBefore = null; refreshScene(); }
@@ -1239,6 +1257,17 @@ function closeModal() { $('#modalBack').classList.add('hidden'); $('#modal').inn
 $('#modalBack').addEventListener('mousedown', e => { if (e.target.id === 'modalBack') closeModal(); });
 
 // ------------------------------------------------------------------ machine dialog
+// Any picture -> JPEG/PNG data URL, long side <= 1600 px.
+async function imageToDataUrl(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('unsupported image')); i.src = url; });
+    const k = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(img.naturalWidth * k)); c.height = Math.max(1, Math.round(img.naturalHeight * k));
+    const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
+    return c.toDataURL('image/jpeg', 0.9);
+  } finally { URL.revokeObjectURL(url); }
+}
 async function loadMachineFile(file, { keepSettings = false, silent = false } = {}) {
   busy(`Loading machine model ${file.name}`);
   try {
@@ -1255,8 +1284,14 @@ async function loadMachineFile(file, { keepSettings = false, silent = false } = 
   } catch (e) { toast(`Could not load machine model: ${e.message}`, 'err'); console.error(e); }
   busy(null);
 }
+const useSimpleModel = () => !!state.machine.simpleModel && (state.machine.modelSource === 'simple' || !state.machine.modelName);
+// Shows either the simple moving machine or the loaded 3D model file (static).
+function showMachineObject(outer) {
+  if (useSimpleModel()) viewer.setMachineRig(buildMachine(THREE, state.machine.simpleModel));
+  else viewer.setMachine(outer);
+}
 function buildMachineObject() {
-  if (!machineRaw) { viewer.setMachine(null); machineStats = null; return; }
+  if (!machineRaw) { showMachineObject(null); machineStats = null; return; }
   const inner = new THREE.Group();
   if (machineRaw.parent) machineRaw.parent.remove(machineRaw);
   inner.add(machineRaw);
@@ -1271,7 +1306,7 @@ function buildMachineObject() {
   const b2 = new THREE.Box3().setFromObject(inner);
   let tris = 0; machineRaw.traverse(o => { if (o.isMesh) { tris += (o.geometry.index ? o.geometry.index.count : o.geometry.attributes.position.count) / 3; o.material.transparent = true; o.material.opacity = 0.9; } });
   machineStats = { min: b2.min.toArray(), max: b2.max.toArray(), size: b2.getSize(new THREE.Vector3()).toArray(), triangles: Math.round(tris), surfaces: horizontalSurfaces(outer) };
-  viewer.setMachine(outer);
+  showMachineObject(outer);
 }
 
 // Large upward-facing flat surfaces (bed, spoilboard, rails, beam tops) with exact heights:
@@ -1301,6 +1336,9 @@ function openMachineDialog() {
   const m = state.machine, l = m.limits;
   const fieldsHtml = (rows) => rows.map(([k, label, unit, val]) => `<label>${label}</label><div class="unit"><input data-k="${k}" value="${val ?? ''}" />${unit ? `<span>${unit}</span>` : ''}</div>`).join('');
   const ai = m.ai;
+  const sm = m.simpleModel;
+  const simpleDef = sm ? { x: sm.travel.x, y: sm.travel.y, z: sm.travel.z, c: sm.clearance }
+    : { x: +(m.envelope.max[0] - m.envelope.min[0]).toFixed(1), y: +(m.envelope.max[1] - m.envelope.min[1]).toFixed(1), z: +(m.envelope.max[2] - m.envelope.min[2]).toFixed(1), c: 150 };
   const dlg = modal({
     title: 'Machine setup', iconName: 'machine',
     body: `<div class="cols"><div>
@@ -1310,6 +1348,15 @@ function openMachineDialog() {
         <p style="margin-top:8px">${aiName()} fills in the travel, controller and safe cutting limits. You can change anything on the right.</p></div>
       ${ai ? `<div class="ai-card"><p><b>${esc(ai.name || m.name)}</b> · ${esc(ai.machineType || '')} · confidence ${Math.round((ai.confidence || 0) * 100)}%</p>${ai.travel ? `<p>Travel ${ai.travel.x} × ${ai.travel.y} × ${ai.travel.z} mm</p>` : ''}${ai.toolChange ? `<p><b>Tool changes:</b> ${esc(ai.toolChange)}</p>` : ''}<p>${esc(ai.notes || '')}</p>
         ${ai.scaleLooksWrong ? `<p class="warn-txt">The AI thinks the model scale is wrong — try units: ${esc(ai.suggestedUnits)}</p>` : ''}${ai.upAxisLooksWrong ? '<p class="warn-txt">The AI thinks the up-axis is wrong — try switching Y/Z.</p>' : ''}</div>` : ''}
+      <h5>SIMPLE MODEL FROM A PICTURE</h5>
+      <div class="ai-card" id="mSimple">
+        <div class="drop-zone" id="mPicDrop">${icon('upload', 22)}<div style="margin-top:4px"><b>Drop, paste (Ctrl+V) or click to add a picture of your machine</b></div><small>A screenshot of your CAD is fine · optional</small></div>
+        <div id="mPicPrev" style="display:none;align-items:center;gap:8px;margin-top:8px"><img id="mPicImg" style="max-height:90px;max-width:160px;border-radius:6px" /><button id="mPicRemove">${icon('trash', 15)}Remove picture</button></div>
+        <div class="fields" style="margin-top:10px">${fieldsHtml([['sm.x', 'X travel', 'mm', simpleDef.x], ['sm.y', 'Y travel', 'mm', simpleDef.y], ['sm.z', 'Z travel', 'mm', simpleDef.z], ['sm.c', 'Bed to bottom of gantry', 'mm', simpleDef.c]])}</div>
+        <button class="primary" id="mBuildSimple" style="margin-top:8px">${icon('spark', 15)}Build model</button>
+        ${m.simpleModel ? `<p class="ok-txt" style="margin-top:6px">A simple ${esc(m.simpleModel.type)} model is set up.${m.simpleModel.notes ? ' ' + esc(m.simpleModel.notes) : ''}</p>` : '<p style="margin-top:6px">Without a picture a default blocky machine is built from your numbers. The model moves with the tool in the simulation and warns if the part is too tall to fit under the gantry.</p>'}
+        ${m.simpleModel && m.modelName ? `<div class="fields" style="margin-top:6px"><label>Show</label><select id="mSource"><option value="simple" ${m.modelSource !== 'file' ? 'selected' : ''}>Simple model</option><option value="file" ${m.modelSource === 'file' ? 'selected' : ''}>Loaded 3D model</option></select></div>` : ''}
+      </div>
       <h5>OPTIONAL: 3D MODEL OF YOUR MACHINE</h5>
       <div class="drop-zone" id="mDrop">${icon('upload', 22)}<div style="margin-top:4px"><b>${m.modelName ? esc(m.modelName) : 'Drop a machine model here (optional)'}</b></div><small>STL · STEP · OBJ · GLB · 3MF · IGES</small></div>
       <div class="fields" style="margin-top:10px">
@@ -1328,7 +1375,7 @@ function openMachineDialog() {
     foot: `<button id="mFit">${icon('fit', 15)}View machine</button><button id="mFromMachine" title="Read the limits and travel straight from your controller through ncSender">${icon('machine', 15)}Get settings from machine</button><span style="flex:1"></span><button id="mCancel">Cancel</button><button class="primary" id="mSave">Save machine</button>`,
   });
   const drop = dlg.querySelector('#mDrop');
-  const pickFile = async f => { readForm(); await loadMachineFile(f, { keepSettings: !!m.ai }); closeModal(); openMachineDialog(); viewer.fitMachine(); };
+  const pickFile = async f => { readForm(); await loadMachineFile(f, { keepSettings: !!m.ai || !!m.simpleModel }); if (m.simpleModel) m.modelSource = 'file'; buildMachineObject(); refreshScene(); persist(); closeModal(); openMachineDialog(); viewer.fitMachine(); };
   drop.onclick = () => { const fi = $('#fileInput'); fi.accept = ACCEPT; fi.value = ''; fi.onchange = () => fi.files[0] && pickFile(fi.files[0]); fi.click(); };
   drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
   drop.ondragleave = () => drop.classList.remove('over');
@@ -1340,10 +1387,64 @@ function openMachineDialog() {
   dlg.querySelector('#mFromMachine').onclick = () => { readForm(); ncGetMachineSettings(() => openMachineDialog()); };
   const rm = dlg.querySelector('#mRemove');
   if (rm) rm.onclick = async () => { readForm(); machineRaw = null; m.modelName = null; buildMachineObject(); await store.del('machineFile'); refreshScene(); closeModal(); openMachineDialog(); };
+  // ---- simple model from a picture
+  let pic = null;
+  const picDrop = dlg.querySelector('#mPicDrop'), picPrev = dlg.querySelector('#mPicPrev');
+  const setPic = async f => {
+    if (!f || !(f.type || '').startsWith('image/')) return toast('That is not a picture file', 'warn');
+    try {
+      pic = await imageToDataUrl(f);
+      dlg.querySelector('#mPicImg').src = pic; picPrev.style.display = 'flex'; picDrop.style.display = 'none';
+    } catch (e) { toast('Could not read that picture: ' + e.message, 'err'); }
+  };
+  picDrop.onclick = () => { const fi = $('#fileInput'); fi.accept = 'image/*'; fi.value = ''; fi.onchange = () => { setPic(fi.files[0]); fi.accept = ACCEPT; }; fi.click(); };
+  picDrop.ondragover = e => { e.preventDefault(); picDrop.classList.add('over'); };
+  picDrop.ondragleave = () => picDrop.classList.remove('over');
+  picDrop.ondrop = e => { e.preventDefault(); picDrop.classList.remove('over'); setPic(e.dataTransfer.files[0]); };
+  dlg.querySelector('#mPicRemove').onclick = () => { pic = null; picPrev.style.display = 'none'; picDrop.style.display = ''; };
+  const onPaste = e => {
+    if (!dlg.isConnected || !dlg.querySelector('#mPicDrop')) return document.removeEventListener('paste', onPaste);
+    const f = [...(e.clipboardData?.files || [])].find(x => x.type.startsWith('image/'));
+    if (f) { e.preventDefault(); setPic(f); }
+  };
+  document.addEventListener('paste', onPaste);
+  const src = dlg.querySelector('#mSource');
+  if (src) src.onchange = () => { m.modelSource = src.value; buildMachineObject(); refreshScene(); persist(); };
+  dlg.querySelector('#mBuildSimple').onclick = async () => {
+    const val = k => Number(dlg.querySelector(`[data-k="sm.${k}"]`).value);
+    const travel = { x: val('x'), y: val('y'), z: val('z') }, clearance = val('c');
+    if (![travel.x, travel.y, travel.z, clearance].every(v => Number.isFinite(v) && v > 0)) return toast('Fill in X, Y, Z travel and the bed-to-gantry clearance (mm)', 'warn');
+    readForm();
+    const finish = (spec, msg, kind) => {
+      const env = envelopeOf(spec);
+      m.simpleModel = spec; m.modelSource = 'simple';
+      m.envelope = { min: [...env.min], max: [...env.max] }; m.tableZ = env.tableZ;
+      buildMachineObject(); persist(); refreshScene(); renderTree(); renderProps();
+      for (const op of state.ops) if (op.moves) op.status = 'pending';
+      state.view.machine = true; refreshScene(); viewer.fitMachine();
+      toast(msg, kind);
+    };
+    if (!pic) { closeModal(); finish(specFromNumbers({ travel, clearance }), 'Simple machine model built from your numbers', 'ok'); openMachineDialog(); return; }
+    closeModal();
+    const panel = new TaskPanel('Datum CAM is reading your machine picture');
+    try {
+      const r = await runAI(panel, { kind: 'machinePhoto', images: [{ name: 'machine', data: pic }], label: `${aiName()} is looking at your machine`, prompt: machinePhotoPrompt({ travel, clearance, notes: m.description }) });
+      const j = r.json;
+      panel.close();
+      if (j && typeof j === 'object' && (j.bed || j.beam || j.spindle || j.frame)) finish(normalizeSpec(j, { travel, clearance }), 'Simple machine model built from your picture', 'ok');
+      else finish(specFromNumbers({ travel, clearance }), 'The AI did not return usable proportions — a default shape was used', 'warn');
+    } catch (e) {
+      panel.close();
+      if (e.cancelled) { openMachineDialog(); return; }
+      finish(specFromNumbers({ travel, clearance }), 'The AI could not read the picture (' + e.message + ') — a default shape was used', 'warn');
+    }
+    openMachineDialog();
+  };
   const readForm = () => {
     m.description = dlg.querySelector('#mDesc').value;
     dlg.querySelectorAll('[data-k]').forEach(el => {
       const k = el.dataset.k, v = el.value;
+      if (k.startsWith('sm.')) return;
       if (k === 'name') m.name = v;
       else if (k === 'controller') { l.controller = v; state.post.post = v; }
       else if (k.startsWith('env.')) { const [, mm, a] = k.split('.'); m.envelope[mm][+a] = Number(v); }
@@ -1441,8 +1542,8 @@ function openToolDialog() {
 }
 
 // ------------------------------------------------------------------ AI task panel (progress bar, live status, cancel)
-const DEFAULT_MS = { plan: 120000, machine: 50000, describe: 35000, chat: 35000, fix: 45000 };
-const EXPECTED_CHARS = { plan: 7000, machine: 1600, describe: 1600, chat: 900, fix: 700 };
+const DEFAULT_MS = { plan: 120000, machine: 50000, machinePhoto: 60000, describe: 35000, chat: 35000, fix: 45000 };
+const EXPECTED_CHARS = { plan: 7000, machine: 1600, machinePhoto: 900, describe: 1600, chat: 900, fix: 700 };
 function expectedMs(kind) {
   const d = JSON.parse(localStorage.getItem('vanguard.durations') || '{}');
   return d[`${kind}:${state.provider}`] || DEFAULT_MS[kind] || 60000;
@@ -2075,7 +2176,11 @@ document.addEventListener('keydown', e => {
 });
 const vw = $('.viewport-wrap');
 vw.addEventListener('dragover', e => e.preventDefault());
-vw.addEventListener('drop', e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) loadPartFile(f); });
+vw.addEventListener('drop', e => {
+  e.preventDefault(); const f = e.dataTransfer.files[0];
+  if (f && (f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name))) return toast('Open Machine settings to use a picture of your machine');
+  if (f) loadPartFile(f);
+});
 
 // =================================================================== feature pack
 // Settings, zero wizard, stock thickness, flip jobs, nesting, 2D import + inlays, cut log,
@@ -3028,6 +3133,8 @@ function showSimReport(rep) {
   for (const [opId, g] of rep.gouges) items.push({ op: opById(opId), kind: 'bad', text: `Cuts into the part in ${g.cells} spot(s), up to ${g.depth.toFixed(2)} mm deep, near X${g.x.toFixed(1)} Y${g.y.toFixed(1)}.`, fix: `The simulation shows this operation cutting up to ${g.depth.toFixed(2)} mm into the finished part near X${g.x.toFixed(1)} Y${g.y.toFixed(1)}. Change it so it leaves the part intact.`, t: g.t });
   for (const c of rep.clamps) items.push({ op: opById(c.opId), kind: 'bad', text: `Tool hits “${c.name}” at ${fmtTime(c.t)} (X${c.x.toFixed(1)} Y${c.y.toFixed(1)} Z${c.z.toFixed(1)}).`, fix: `The tool collides with the clamp/keep-out zone "${c.name}" at X${c.x.toFixed(1)} Y${c.y.toFixed(1)}. Change the operation so it stays clear.`, t: c.t });
   for (const h of rep.holder) items.push({ op: opById(h.opId), kind: 'warn', text: `Material is deeper than the cutting length (${h.depth.toFixed(1)} mm vs ${h.flute} mm flutes) at ${fmtTime(h.t)} — the shank or holder would rub. Use a longer bit or cut less deep.`, fix: `The bit's flutes (${h.flute} mm) are shorter than the material depth (${h.depth.toFixed(1)} mm) at ${fmtTime(h.t)}; the shank/holder would rub. Pick a longer tool or reduce the depth.`, t: h.t });
+  const gc = clearanceIssue();
+  if (gc) items.push({ op: null, kind: 'warn', text: `Part is too tall to fit under the gantry by ${gc.overBy.toFixed(1)} mm — the beam would hit the top of the stock or clamps.` });
   if (!items.length) { toast('Simulation complete — no problems found', 'ok'); return; }
   const dlg = modal({
     title: `Simulation found ${items.length} problem${items.length > 1 ? 's' : ''}`, iconName: 'warn', narrow: true,
@@ -3091,3 +3198,4 @@ setProvider(state.provider);
 loadModels();
 checkAI();
 ncPoll();
+initUpdater();

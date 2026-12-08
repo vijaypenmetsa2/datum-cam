@@ -23,9 +23,17 @@ app.setPath('userData', userData);
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) app.exit(0);
 
+// portable build: clear leftovers from a previous self-update
+const portableExe = process.env.PORTABLE_EXECUTABLE_FILE;
+if (gotLock && portableExe) {
+  for (const f of [path.join(path.dirname(portableExe), 'Datum-CAM-update.tmp'), portableExe + '.old']) {
+    try { fs.rmSync(f, { force: true }); } catch { /* ignore */ }
+  }
+}
+
 let win = null;
 async function createWindow() {
-  const port = await startServer(PREFERRED_PORT);
+  const port = await startServer(PREFERRED_PORT, { onQuit: () => app.quit() });
   win = new BrowserWindow({
     width: 1600, height: 960, minWidth: 1000, minHeight: 640,
     backgroundColor: '#14171b', title: 'Datum CAM', show: false,

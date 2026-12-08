@@ -132,6 +132,29 @@ JSON format:
 Never exceed machine limits. Material options: ${Object.keys(MATERIALS).join(', ')}.`;
 }
 
+export function machinePhotoPrompt({ travel, clearance, notes }) {
+  const t = travel || {};
+  return `You are a CNC machine expert. The attached picture is a CAD image or screenshot of the user's CNC machine (it may be rough or at an angle). Build a SIMPLE blocky model of it: a base frame, a bed, two uprights with an X beam, a Z carriage and a spindle.
+KNOWN FACTS (exact, do not change): X travel ${t.x} mm, Y travel ${t.y} mm, Z travel ${t.z} mm, and the clearance from the bed top up to the bottom of the X gantry beam is ${clearance} mm.${notes ? `\nUSER NOTES: "${notes}"` : ''}
+
+Decide the type: "gantry" if the gantry (uprights + beam) moves in Y over a fixed bed, or "moving-table" if the bed moves in Y under a fixed gantry. Then estimate the proportions in mm relative to the known travel and clearance: frame footprint, bed size and height above the floor, upright size, beam height and depth, carriage size, spindle diameter and length. Take colours from the picture only if they are obvious (hex like "#2f6fb0"). IGNORE linear rails, ball screws, motors, brackets, cables and covers. Units are mm, Z up. ${STATUS_RULE}
+Return ONLY one JSON object in exactly this format (example numbers shown):
+{
+  "type": "gantry"|"moving-table",
+  "travel": {"x": ${t.x}, "y": ${t.y}, "z": ${t.z}},
+  "clearance": ${clearance},
+  "frame": {"w": 1000, "d": 900, "h": 60},
+  "bed": {"w": 880, "d": 780, "t": 30, "z": 90},
+  "upright": {"w": 70, "d": 100},
+  "beam": {"h": 90, "d": 80},
+  "carriage": {"w": 130, "h": 230, "d": 60},
+  "spindle": {"dia": 80, "len": 200},
+  "toolStickout": 30,
+  "colors": {"frame": "#4a4f57", "bed": "#b08850", "gantry": "#2f6fb0", "carriage": "#8a8f98", "spindle": "#c0392b"},
+  "notes": string (one short sentence about what you saw and any guesses)
+}`;
+}
+
 export function machineDescribePrompt({ description }) {
   return `You are a CNC machine expert configuring CAM software from the user's description of their machine.
 USER'S DESCRIPTION: "${description}"

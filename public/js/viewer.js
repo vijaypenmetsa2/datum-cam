@@ -1,8 +1,55 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
 import { toolProfile } from './cam/field.js';
+import { applyPose, envelopeOf } from './machinemodel.js';
 
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
+
+// Converts between premultiplied and straight alpha (see buildComposer).
+const AlphaShader = premultiply => ({
+  uniforms: { tDiffuse: { value: null } },
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+  fragmentShader: `uniform sampler2D tDiffuse; varying vec2 vUv;
+    void main(){ vec4 c = texture2D(tDiffuse, vUv);
+      ${premultiply ? 'c.rgb *= c.a;' : 'if (c.a > 0.0001) c.rgb /= c.a;'}
+      gl_FragColor = c; }`,
+});
+
+// Thin dark outlines where depth or surface normal jumps. Needs GTAOPass's depth + view-space normal buffers (meshes only).
+const OutlineShader = {
+  uniforms: { tDiffuse: { value: null }, tDepth: { value: null }, tNormal: { value: null }, texel: { value: new THREE.Vector2(1, 1) }, near: { value: 0.5 }, far: { value: 200000 }, strength: { value: 0.75 } },
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+  fragmentShader: `
+    uniform sampler2D tDiffuse, tDepth, tNormal; uniform vec2 texel; uniform float near, far, strength; varying vec2 vUv;
+    float lin(vec2 uv){ float z = texture2D(tDepth, uv).x * 2.0 - 1.0; return 2.0 * near * far / (far + near - z * (far - near)); }
+    void main(){
+      vec4 c = texture2D(tDiffuse, vUv);
+      // 8 neighbours at 1.5 px: a heightfield's smoothed edge normals turn over ~3 cells, so a 1 px
+      // cross alone catches the crease only in places and the outline looks dotted
+      vec2 o[8]; o[0] = vec2(1.0, 0.0); o[1] = vec2(-1.0, 0.0); o[2] = vec2(0.0, 1.0); o[3] = vec2(0.0, -1.0);
+      o[4] = vec2(0.7071, 0.7071); o[5] = vec2(-0.7071, 0.7071); o[6] = vec2(0.7071, -0.7071); o[7] = vec2(-0.7071, -0.7071);
+      float d0 = lin(vUv); vec3 n0 = texture2D(tNormal, vUv).xyz * 2.0 - 1.0;
+      float e = 0.0;
+      for (int i = 0; i < 8; i++) {
+        vec2 uv = vUv + o[i] * texel * 1.5;
+        float d = lin(uv); vec3 n = texture2D(tNormal, uv).xyz * 2.0 - 1.0;
+        // depth jump relative to distance, tolerant of surfaces seen at grazing angles
+        float slope = abs(dot(n0, vec3(o[i], 0.0)));
+        float dj = abs(d - d0) / (d0 * (0.006 + 0.03 * slope));
+        e = max(e, smoothstep(1.0, 2.0, dj));
+        e = max(e, smoothstep(0.2, 0.55, 1.0 - dot(n0, n)));
+      }
+      c.rgb *= 1.0 - strength * e;
+      gl_FragColor = c;
+    }`
+};
 
 const COLORS = { rapid: 0xff5b5b, cut: 0x3d9bff, plunge: 0xffb02e, ramp: 0x3ddc84 };
 
@@ -11,6 +58,9 @@ export class Viewer {
     this.el = el;
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.localClippingEnabled = true;
     el.appendChild(this.renderer.domElement);
     this.scene = new THREE.Scene();
@@ -23,10 +73,14 @@ export class Viewer {
     this.controls.screenSpacePanning = true;
     this.controls.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.PAN };
 
-    this.scene.add(new THREE.HemisphereLight(0xdfe8ff, 0x30343a, 1.25));
-    const key = new THREE.DirectionalLight(0xffffff, 1.6); key.position.set(1, -1.5, 2.5); this.scene.add(key);
-    const fill = new THREE.DirectionalLight(0xbcd4ff, 0.6); fill.position.set(-2, 1, 1); this.scene.add(fill);
-    this.camLight = new THREE.DirectionalLight(0xffffff, 0.5); this.scene.add(this.camLight);
+    // soft studio reflections + low ambient; key/fill lights ride on the camera so shading is the same from every angle
+    this.scene.environment = new THREE.PMREMGenerator(this.renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environmentIntensity = 0.4;
+    this.scene.add(new THREE.HemisphereLight(0xdfe8ff, 0x30343a, 0.35));
+    this.scene.add(this.camera);
+    const rig = (color, intensity, x, y, z) => { const l = new THREE.DirectionalLight(color, intensity); l.position.set(x, y, z); const t = new THREE.Object3D(); t.position.set(0, 0, -1); this.camera.add(l, t); l.target = t; return l; };
+    rig(0xffffff, 1.9, -1, 1.4, 1.2);   // key: upper-left of the view
+    rig(0xbcd4ff, 0.55, 1.5, -0.4, 0.8); // fill: right
 
     this.world = new THREE.Group(); this.scene.add(this.world);
     this.machineGroup = new THREE.Group(); this.world.add(this.machineGroup);
@@ -45,13 +99,68 @@ export class Viewer {
     this.renderer.domElement.addEventListener('pointerdown', e => { this._down = [e.clientX, e.clientY]; });
     this.renderer.domElement.addEventListener('pointerup', e => this.onClick(e));
     this.renderer.domElement.addEventListener('dblclick', () => this.fit());
-    const loop = () => { this.controls.update(); this.camLight.position.copy(this.camera.position); this.renderer.render(this.scene, this.camera); requestAnimationFrame(loop); };
+    this.effects = localStorage.getItem('datum.effects') !== '0';
+    this.buildComposer();
+    this.resize();
+    const loop = () => { this.controls.update(); this.draw(); requestAnimationFrame(loop); };
     loop();
+  }
+
+  // AO + outline + tone-mapped output. Falls back to a plain render if the composer can't be built.
+  buildComposer() {
+    try {
+      const pr = this.renderer.getPixelRatio();
+      const target = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 });
+      const comp = new EffectComposer(this.renderer, target);
+      comp.setPixelRatio(pr);
+      const gtao = new GTAOPass(this.scene, this.camera, 1, 1);
+      gtao.blendIntensity = 0.6;
+      gtao.output = GTAOPass.OUTPUT.Default;
+      gtao.updateGtaoMaterial({ radius: 5, distanceExponent: 1.5, thickness: 2, scale: 1, samples: 12, distanceFallOff: 1, screenSpaceRadius: false });
+      // meshes only in the G-buffer: lines/points are skipped by GTAOPass; also skip see-through helper volumes (stock fill, envelope, fixtures)
+      const baseHide = gtao._overrideVisibility.bind(gtao);
+      gtao._overrideVisibility = () => {
+        baseHide();
+        this.scene.traverse(o => { if (o.isMesh && o.visible && o.material && o.material.transparent && o.material.depthWrite === false) { o.visible = false; gtao._visibilityCache.push(o); } });
+      };
+      const outline = new ShaderPass(OutlineShader);
+      outline.uniforms.tDepth.value = gtao.depthTexture; outline.uniforms.tNormal.value = gtao.normalTexture;
+      const fxaa = new ShaderPass(FXAAShader);
+      comp.addPass(new RenderPass(this.scene, this.camera));
+      // The canvas is see-through (the CSS viewport background shows behind it), so its colours are
+      // premultiplied by alpha. Tone mapping + sRGB must run on straight colours, otherwise faint
+      // see-through helpers (envelope box, stock fill) come out as bright blue sheets.
+      const unpremul = new ShaderPass(AlphaShader(false)), premul = new ShaderPass(AlphaShader(true));
+      comp.addPass(gtao); comp.addPass(outline); comp.addPass(unpremul); comp.addPass(new OutputPass()); comp.addPass(premul); comp.addPass(fxaa);
+      Object.assign(this, { composer: comp, gtaoPass: gtao, outlinePass: outline, fxaaPass: fxaa });
+    } catch (err) { console.warn('post-processing unavailable', err); this.composer = null; }
+  }
+  setEffects(on) {
+    this.effects = !!on;
+    try { localStorage.setItem('datum.effects', on ? '1' : '0'); } catch {}
+  }
+  draw() {
+    if (this.effects && this.composer) {
+      // GTAO radius scales with the scene so AO stays subtle at any part size
+      this.camera.updateMatrixWorld();
+      const dist = this.camera.position.distanceTo(this.controls.target);
+      this.gtaoPass.updateGtaoMaterial({ radius: Math.max(0.5, dist * 0.03) });
+      this.outlinePass.uniforms.near.value = this.camera.near; this.outlinePass.uniforms.far.value = this.camera.far;
+      this.composer.render();
+    } else this.renderer.render(this.scene, this.camera);
   }
 
   resize() {
     const w = this.el.clientWidth || 1, h = this.el.clientHeight || 1;
     this.renderer.setSize(w, h, false);
+    if (this.composer) {
+      const pr = this.renderer.getPixelRatio();
+      this.composer.setPixelRatio(pr); this.composer.setSize(w, h);
+      this.outlinePass.uniforms.texel.value.set(1 / (w * pr), 1 / (h * pr));
+      this.fxaaPass.material.uniforms.resolution.value.set(1 / (w * pr), 1 / (h * pr));
+      // GTAO re-binds its G-buffer textures on resize; refresh our references
+      this.outlinePass.uniforms.tDepth.value = this.gtaoPass.depthTexture; this.outlinePass.uniforms.tNormal.value = this.gtaoPass.normalTexture;
+    }
     this.renderer.domElement.style.width = w + 'px'; this.renderer.domElement.style.height = h + 'px';
     this.camera.aspect = w / h; this.camera.updateProjectionMatrix();
   }
@@ -89,7 +198,20 @@ export class Viewer {
   // ---------------- machine
   setMachine(object) {
     this.machineContent.clear();
+    this.machineRig = null;
     if (object) this.machineContent.add(object);
+  }
+  // Simple blocky machine with moving axes (see machinemodel.js). Tool tip coords are MACHINE coords.
+  setMachineRig(rig) {
+    this.setMachine(rig ? rig.root : null);
+    this.machineRig = rig || null;
+    this.parkMachine();
+  }
+  poseMachine(x, y, z) { if (this.machineRig) applyPose(this.machineRig, x, y, z); }
+  parkMachine() {
+    const r = this.machineRig; if (!r) return;
+    const e = envelopeOf(r.spec);
+    applyPose(r, e.min[0], e.min[1], e.max[2]);
   }
   setMachineVisible(v) { this.machineGroup.visible = v; }
   setMachineOffset(v3) { this.machineGroup.position.copy(v3); }
@@ -113,7 +235,7 @@ export class Viewer {
     if (this.partEdges) this.setupGroup.remove(this.partEdges);
     this.partMesh = null; this.partEdges = null;
     if (!geometry) return;
-    const mat = new THREE.MeshStandardMaterial({ color: 0xb9c3cf, metalness: 0.35, roughness: 0.45, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
+    const mat = new THREE.MeshStandardMaterial({ color: 0xaab4c0, metalness: 0.3, roughness: 0.4, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
     this.partMesh = new THREE.Mesh(geometry, mat);
     this.setupGroup.add(this.partMesh);
     const eg = new THREE.EdgesGeometry(geometry, 30);
@@ -236,7 +358,7 @@ export class Viewer {
   // ---------------- camera
   bounds() {
     const b = new THREE.Box3();
-    for (const o of [this.partMesh, this.stockObj, this.pathGroup]) if (o && o.visible) b.expandByObject(o);
+    for (const o of [this.partMesh, this.stockObj, this.simMesh, this.pathGroup]) if (o && o.visible) b.expandByObject(o);
     if (b.isEmpty() && this.machineContent.children.length) b.expandByObject(this.machineContent);
     if (b.isEmpty()) b.set(new THREE.Vector3(-50, -50, 0), new THREE.Vector3(50, 50, 50));
     return b;
@@ -271,7 +393,7 @@ export class Viewer {
     const box = target ? new THREE.Box3().expandByObject(target) : this.bounds();
     for (const n of names) {
       this.fit(new THREE.Vector3(...dirs[n]), box);
-      this.renderer.render(this.scene, this.camera);
+      this.draw();
       const c = document.createElement('canvas');
       const s = Math.min(1, size / Math.max(canvas.width, canvas.height));
       c.width = Math.round(canvas.width * s); c.height = Math.round(canvas.height * s);

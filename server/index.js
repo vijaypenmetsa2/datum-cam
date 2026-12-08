@@ -6,9 +6,12 @@ import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { ask, status, extractJson, usage } from './ai.js';
 import ncsender from './ncsender.js';
+import { updateRouter } from './update.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const app = express();
+const pkgVersion = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
+const serverOptions = {}; // set by startServer: { onQuit }
 // Only this app's own page may call the API (blocks other websites from using your AI login).
 app.use('/api', (req, res, next) => {
   const origin = req.get('origin');
@@ -18,6 +21,7 @@ app.use('/api', (req, res, next) => {
 });
 app.use(express.json({ limit: '80mb' }));
 app.use('/api/ncsender', ncsender);
+app.use('/api/update', updateRouter({ version: pkgVersion, onQuit: () => serverOptions.onQuit?.() }));
 
 app.use('/', express.static(path.join(root, 'public')));
 // packaged app: Three.js addons are copied to vendor/three-addons (see scripts/prepare-dist.mjs)
@@ -89,12 +93,15 @@ app.post('/api/ai/ask', async (req, res) => {
 
 // Start on `port`; if it is taken, fall back to any free port. Resolves to the port used.
 // (Express 5's app.listen also calls its callback on errors, so the server is created directly.)
-export function startServer(port = Number(process.env.PORT) || 5173) {
+// Call as startServer(port) or startServer(port, { onQuit }) (or startServer({ onQuit })).
+export function startServer(port = Number(process.env.PORT) || 5173, options = {}) {
+  if (port && typeof port === 'object') { options = port; port = Number(process.env.PORT) || 5173; }
+  if (options.onQuit) serverOptions.onQuit = options.onQuit;
   return new Promise((resolve, reject) => {
     const srv = http.createServer(app);
     srv.once('listening', () => resolve(srv.address().port));
     srv.once('error', e => {
-      if (e.code === 'EADDRINUSE' && port !== 0) startServer(0).then(resolve, reject);
+      if (e.code === 'EADDRINUSE' && port !== 0) startServer(0, options).then(resolve, reject);
       else reject(e);
     });
     srv.listen(port, '127.0.0.1');

@@ -2,6 +2,13 @@
 import * as THREE from 'three';
 import { toolProfile } from './cam/field.js';
 
+// vertex colours are a linear attribute: convert the sRGB design colours once
+const lin = (r, g, b) => new THREE.Color().setRGB(r, g, b, THREE.SRGBColorSpace);
+const STOCK_LIN = lin(0.78, 0.6, 0.38);   // untouched tan stock
+const GOUGE_LIN = lin(1, 0.15, 0.15);
+const CUT_TOP = lin(0.604, 0.639, 0.678);  // machined aluminium #9aa3ad
+const CUT_DEEP = lin(0.42, 0.45, 0.49);    // darker with depth
+
 export class StockSim {
   constructor(stock, maxCells = 2000000) {
     this.stock = stock;
@@ -13,7 +20,6 @@ export class StockSim {
     this.h = new Float32Array(this.nx * this.ny).fill(stock.zmax);
     this.dx = new Float32Array(this.nx * this.ny); this.dy = new Float32Array(this.nx * this.ny); // sub-cell wall offsets (mm)
     this.deep = new Uint8Array(this.nx * this.ny); // floor cell already seen well inside a cutter: no wall offset
-    this.snx = new Float32Array(this.nx * this.ny); this.sny = new Float32Array(this.nx * this.ny); // stored surface normal (x,y); nz = sqrt(1-x²-y²)
     this.owner = new Int16Array(this.nx * this.ny).fill(-1); // which timeline entry last cut each cell
     this.cur = -1;
     const geo = new THREE.PlaneGeometry(w, h, this.nx - 1, this.ny - 1);
@@ -32,7 +38,8 @@ export class StockSim {
     this.normals = geo.attributes.normal;
     // bounding sphere of the stock box, computed once (heights never leave the box)
     geo.boundingSphere = new THREE.Box3(new THREE.Vector3(stock.xmin, stock.ymin, stock.zmin), new THREE.Vector3(stock.xmax, stock.ymax, stock.zmax)).getBoundingSphere(new THREE.Sphere());
-    const mat = new THREE.MeshStandardMaterial({ vertexColors: true, alphaTest: 0.01, flatShading: false, metalness: 0.25, roughness: 0.55, side: THREE.DoubleSide });
+    // polygonOffset pushes the stock back a hair so toolpath lines lying on the surface draw cleanly
+    const mat = new THREE.MeshStandardMaterial({ vertexColors: true, alphaTest: 0.01, flatShading: false, metalness: 0.3, roughness: 0.4, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
     this.mesh = new THREE.Mesh(geo, mat);
     this.bottom = this.makeBottom(geo, mat);
     this.makeWalls(mat);
@@ -48,10 +55,12 @@ export class StockSim {
   // opaque underside at zmin sharing the top's index buffer; alpha 0 where the top is cut through
   makeBottom(top, mat) {
     const st = this.stock, n = this.pos.count, P = new Float32Array(n * 3), C = new Float32Array(n * 4), N = new Float32Array(n * 3);
+    // a hair below zmin, drawn from below only: cut floors that reach zmin no longer z-fight with it
+    const zb = st.zmin - 0.05 * Math.min(this.rx, this.ry);
     for (let k = 0; k < this.nx * this.ny; k++) {
       const v = this.map[k], i = k % this.nx, j = (k - i) / this.nx;
-      P[v * 3] = st.xmin + i * this.rx; P[v * 3 + 1] = st.ymin + j * this.ry; P[v * 3 + 2] = st.zmin;
-      C[v * 4] = 0.78; C[v * 4 + 1] = 0.6; C[v * 4 + 2] = 0.38; C[v * 4 + 3] = 1;
+      P[v * 3] = st.xmin + i * this.rx; P[v * 3 + 1] = st.ymin + j * this.ry; P[v * 3 + 2] = zb;
+      C[v * 4] = STOCK_LIN.r; C[v * 4 + 1] = STOCK_LIN.g; C[v * 4 + 2] = STOCK_LIN.b; C[v * 4 + 3] = 1;
       N[v * 3 + 2] = 1; // flipped automatically when seen from below (DoubleSide)
     }
     const g = new THREE.BufferGeometry();
@@ -61,7 +70,8 @@ export class StockSim {
     g.setIndex(top.index);
     g.boundingSphere = top.boundingSphere;
     this.bcolors = g.attributes.color;
-    return new THREE.Mesh(g, mat);
+    const bmat = mat.clone(); bmat.side = THREE.BackSide; // only visible from underneath
+    return new THREE.Mesh(g, bmat);
   }
 
   // four outward-facing side walls: per border cell a top vertex (follows the surface) and a bottom vertex at zmin
@@ -110,8 +120,8 @@ export class StockSim {
   }
 
   // remember the current stock as the starting point for rewinds
-  snapshot() { this.base = this.h.slice(); this.baseDeep = this.deep.slice(); this.baseDx = this.dx.slice(); this.baseDy = this.dy.slice(); this.baseNx = this.snx.slice(); this.baseNy = this.sny.slice(); this.markAllDirty(); }
-  reset() { if (this.base) { this.h.set(this.base); this.dx.set(this.baseDx); this.dy.set(this.baseDy); this.deep.set(this.baseDeep); this.snx.set(this.baseNx); this.sny.set(this.baseNy); } else { this.h.fill(this.stock.zmax); this.dx.fill(0); this.dy.fill(0); this.deep.fill(0); this.snx.fill(0); this.sny.fill(0); } this.owner.fill(-1); this.markAllDirty(); this.sync(this.lastPartHeight); }
+  snapshot() { this.base = this.h.slice(); this.baseDeep = this.deep.slice(); this.baseDx = this.dx.slice(); this.baseDy = this.dy.slice(); this.markAllDirty(); }
+  reset() { if (this.base) { this.h.set(this.base); this.dx.set(this.baseDx); this.dy.set(this.baseDy); this.deep.set(this.baseDeep); } else { this.h.fill(this.stock.zmax); this.dx.fill(0); this.dy.fill(0); this.deep.fill(0); } this.owner.fill(-1); this.markAllDirty(); this.sync(this.lastPartHeight); }
   heightAt(x, y) {
     const i = Math.round((x - this.stock.xmin) / this.rx), j = Math.round((y - this.stock.ymin) / this.ry);
     if (i < 0 || j < 0 || i >= this.nx || j >= this.ny) return -Infinity;
@@ -123,15 +133,6 @@ export class StockSim {
     this.R = tool.diameter / 2;
     this.prof = toolProfile(tool);
     this.flat = !['ball', 'bull', 'chamfer', 'vbit', 'spot', 'drill'].includes(tool.type);
-    // analytic profile slope d prof / d rho (clamped), for exact surface normals
-    const R = this.R, SMAX = 25;
-    if (tool.type === 'ball') this.slope = rho => Math.min(SMAX, rho / Math.sqrt(Math.max(1e-12, R * R - rho * rho)));
-    else if (tool.type === 'bull') {
-      const rc = Math.min(tool.cornerRadius || 0, R), fl = R - rc;
-      this.slope = rho => { if (rho <= fl) return 0; const u = rho - fl; return Math.min(SMAX, u / Math.sqrt(Math.max(1e-12, rc * rc - u * u))); };
-    } else if (tool.type === 'drill') { const k = 1 / Math.tan(((tool.angle || 118) / 2) * Math.PI / 180); this.slope = () => k; }
-    else if (!this.flat) { const k = 1 / Math.tan(((tool.angle || 90) / 2) * Math.PI / 180), tip = (tool.tipDiameter || 0) / 2; this.slope = rho => rho <= tip ? 0 : k; }
-    else this.slope = null;
   }
 
   // single point: a zero-length move
@@ -155,8 +156,7 @@ export class StockSim {
 
   _sweep(ax, ay, az, bx, by, bz, flat) {
     const s = this.stock, R = this.R, prof = this.prof;
-    const { nx, ny, h, rx, ry, dx, dy, owner, deep, snx, sny } = this;
-    const slope = this.slope;
+    const { nx, ny, h, rx, ry, dx, dy, owner, deep } = this;
     const res = Math.min(rx, ry), M = R + res, M2 = M * M, R2 = R * R, maxOff = 1.0 * res;
     const Rin = Math.max(0, R - res), Rin2 = Rin * Rin, top = s.zmax - 1e-4;
     const i0 = Math.max(0, Math.ceil((Math.min(ax, bx) - M - s.xmin) / rx)), i1 = Math.min(nx - 1, Math.floor((Math.max(ax, bx) + M - s.xmin) / rx));
@@ -185,10 +185,7 @@ export class StockSim {
             zz = az + ez * (ez >= 0 ? t0 : t1);
           } else zz = az + ez * t + prof(Math.sqrt(d2));
           let lowered = false;
-          if (zz < hk) { h[idx] = zz; owner[idx] = this.cur; lowered = true; deep[idx] = 0;
-            if (flat || d2 < 1e-18) { snx[idx] = 0; sny[idx] = 0; }
-            else { const rr = Math.sqrt(d2), sl = slope(rr), inv = -sl / (rr * Math.sqrt(1 + sl * sl)); snx[idx] = cx * inv; sny[idx] = cy * inv; }
-          }
+          if (zz < hk) { h[idx] = zz; owner[idx] = this.cur; lowered = true; deep[idx] = 0; }
           else if (!(zz <= hk + 1e-4 && zz < top) || deep[idx]) continue;
           if (d2 <= Rin2) deep[idx] = 1;
           let ox = 0, oy = 0;
@@ -210,7 +207,7 @@ export class StockSim {
           if (i === 0 && ox < 0) ox = 0; else if (i === nx - 1 && ox > 0) ox = 0;
           if (j === 0 && oy < 0) oy = 0; else if (j === ny - 1 && oy > 0) oy = 0;
           if (ox === dx[idx] && oy === dy[idx]) continue;
-          dx[idx] = ox; dy[idx] = oy; snx[idx] = -cx / rho; sny[idx] = -cy / rho;
+          dx[idx] = ox; dy[idx] = oy;
         }
         if (i < ci0) ci0 = i; if (i > ci1) ci1 = i; if (j < cj0) cj0 = j; if (j > cj1) cj1 = j;
       }
@@ -223,6 +220,7 @@ export class StockSim {
   }
 
   // Refresh positions, colours and normals for the dirty rectangle (+1 cell border) only.
+  // Normals come from a 3x3 Sobel gradient of the height grid, so they only change within 1 cell of a changed height.
   sync(partHeight) {
     if (partHeight) this.lastPartHeight = partHeight;
     if (!this.dirty || !this.dirtyRect) return;
@@ -233,16 +231,16 @@ export class StockSim {
     const top = stock.zmax, zmin = stock.zmin, span = Math.max(1, stock.zmax - stock.zmin);
     const P = pos.array, C = colors.array, N = normals.array, BC = this.bcolors.array;
     let wallTouched = false;
-    const { dx, dy, snx, sny } = this;
+    const { dx, dy } = this;
+    const kx = 1 / (8 * rx), ky = 1 / (8 * ry);
     for (let j = j0; j <= j1; j++) {
       for (let i = i0; i <= i1; i++) {
         const k = j * nx + i, v = map[k] * 3, c4 = map[k] * 4, hk = h[k], thru = hk <= zmin + 1e-3;
         P[v] = stock.xmin + i * rx + dx[k]; P[v + 1] = stock.ymin + j * ry + dy[k]; P[v + 2] = thru ? zmin : hk;
-        const cut = (top - hk) / span;
         let r, g, b;
-        if (hk >= top - 1e-4) { r = 0.78; g = 0.6; b = 0.38; }          // untouched stock
-        else { r = 0.62 - cut * 0.25; g = 0.68 - cut * 0.2; b = 0.76 - cut * 0.1; }
-        if (partHeight && partHeight(k) - hk > 0.05) { r = 1; g = 0.15; b = 0.15; } // gouge
+        if (hk >= top - 1e-4) { r = STOCK_LIN.r; g = STOCK_LIN.g; b = STOCK_LIN.b; }          // untouched stock
+        else { const u = Math.min(1, (top - hk) / span); r = CUT_TOP.r + (CUT_DEEP.r - CUT_TOP.r) * u; g = CUT_TOP.g + (CUT_DEEP.g - CUT_TOP.g) * u; b = CUT_TOP.b + (CUT_DEEP.b - CUT_TOP.b) * u; }
+        if (partHeight && partHeight(k) - hk > 0.05) { r = GOUGE_LIN.r; g = GOUGE_LIN.g; b = GOUGE_LIN.b; } // gouge
         C[c4] = r; C[c4 + 1] = g; C[c4 + 2] = b; C[c4 + 3] = thru ? 0 : 1;
         BC[c4 + 3] = thru ? 0 : 1;
         if (i === 0 || j === 0 || i === nx - 1 || j === ny - 1) {
@@ -253,9 +251,16 @@ export class StockSim {
           if (j === ny - 1) this._wallSet(2, nx - 1 - i, x, y, z, r, g, b, a);
           if (i === 0) this._wallSet(3, ny - 1 - j, x, y, z, r, g, b, a);
         }
-        // stored exact normal (0,0,1 for never-touched cells; horizontal for wall tops)
-        const sx = snx[k], sy = sny[k], q = 1 - sx * sx - sy * sy;
-        N[v] = sx; N[v + 1] = sy; N[v + 2] = q > 0 ? Math.sqrt(q) : 0;
+        // geometry normal: Sobel gradient of the (clamped, border-extended) height grid
+        const im = i > 0 ? i - 1 : 0, ip = i < nx - 1 ? i + 1 : nx - 1, jm = j > 0 ? j - 1 : 0, jp = j < ny - 1 ? j + 1 : ny - 1;
+        const rm = jm * nx, r0 = j * nx, rp = jp * nx;
+        const a00 = h[rm + im] < zmin ? zmin : h[rm + im], a10 = h[rm + i] < zmin ? zmin : h[rm + i], a20 = h[rm + ip] < zmin ? zmin : h[rm + ip];
+        const a01 = h[r0 + im] < zmin ? zmin : h[r0 + im], a21 = h[r0 + ip] < zmin ? zmin : h[r0 + ip];
+        const a02 = h[rp + im] < zmin ? zmin : h[rp + im], a12 = h[rp + i] < zmin ? zmin : h[rp + i], a22 = h[rp + ip] < zmin ? zmin : h[rp + ip];
+        const gx = ((a20 + 2 * a21 + a22) - (a00 + 2 * a01 + a02)) * kx * (ip > im ? 2 / (ip - im) : 1);
+        const gy = ((a02 + 2 * a12 + a22) - (a00 + 2 * a10 + a20)) * ky * (jp > jm ? 2 / (jp - jm) : 1);
+        const il = 1 / Math.sqrt(gx * gx + gy * gy + 1);
+        N[v] = -gx * il; N[v + 1] = -gy * il; N[v + 2] = il;
       }
     }
     // rows are contiguous in the PlaneGeometry: one range per attribute covering the spanned rows

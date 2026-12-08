@@ -20,6 +20,7 @@ Get **Datum-CAM-<version>-portable.exe** from the [latest release](../../release
 
 - **First launch:** it takes a few seconds to unpack.
 - **SmartScreen:** the app is unsigned, so Windows may warn you. Click *More info → Run anyway*.
+- **Updates:** from 1.8.0 on, the app checks for new versions by itself. When one is out, an *Update* button appears at the top. One click downloads it, swaps the .exe and restarts.
 - **AI:** you need [Claude Code](https://claude.com/claude-code) and/or the [Codex CLI](https://github.com/openai/codex) installed and signed in once with your subscription.
 
 ## Quick start (from source)
@@ -61,6 +62,7 @@ The sun/moon button switches between light and dark appearance.
 
 1. **Machine.** Ribbon → *Machine*. Type what your machine is, e.g. "PrintNC 330x330mm, 150mm Z, grblHAL", and click **Set up my machine**.
    The AI fills in the travel, the controller and safe cutting limits.
+   **Simple model from a picture:** drop or paste a picture of your machine (a rough CAD screenshot is fine) and type the X/Y/Z travel and the gap from the bed to the bottom of the gantry. The AI builds a simple blocky machine that moves with the tool in the simulation. It warns you if the part is too tall to fit under the gantry. Without a picture, it builds a default shape from your numbers.
    As an option, you can also drop in a 3D model of the machine (STL, STEP, OBJ, GLB, 3MF or IGES). The AI then reads its work envelope and table height from 4 rendered views and the measured flat surfaces.
 2. **Cutting limits.** In the same dialog, set the maximum feed for XY and Z, the rapid rate, the spindle RPM range, and the maximum depth of cut (in mm and as a multiple of tool diameter).
    Also set the maximum width of cut, the maximum full-width slotting depth and the maximum tool diameter.
