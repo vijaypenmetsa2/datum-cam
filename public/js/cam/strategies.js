@@ -579,10 +579,13 @@ function contour2dExact(ctx) {
   const bottom = q.bottom ?? part.zmin, top = q.top ?? stock.zmax;
   const climb = q.direction !== 'conventional';
   const nFin = Math.max(1, Math.round(Number(q.finishPasses) || 1));
-  const loopsByOff = [];
-  for (let i = nFin - 1; i >= 0; i--) {
-    loopsByOff.push(exactLoops(ctx, bottom + 1e-3, R + q.radialLeave + i * q.stepover, q.side === 'outer only').map(l => orientExact(l.pts, climb)));
-  }
+  const mkLoops = z => {
+    const out = [];
+    for (let i = nFin - 1; i >= 0; i--) out.push(exactLoops(ctx, z, R + q.radialLeave + i * q.stepover, q.side === 'outer only').map(l => orientExact(l.pts, climb)));
+    return out;
+  };
+  if (/^(levels|every)/i.test(String(q.walls || '')) && ctx.H) return contour2dLevels(ctx, mkLoops, bottom, top, climb);
+  const loopsByOff = mkLoops(bottom + 1e-3);
   const onion = Math.max(0, Number(q.onionSkin) || 0);
   const levels = levelsFrom(top, bottom + q.axialLeave + onion, contourStep(ctx, loopsByOff[loopsByOff.length - 1], bottom));
   if (onion > 0 && q.finalThrough) levels.push(bottom + q.axialLeave);
@@ -599,6 +602,55 @@ function contour2dExact(ctx) {
       passes.push(li === levels.length - 1 && oi === loopsByOff.length - 1 ? springCopy(pass, q.springPasses) : pass);
     }
     zPrev = z;
+  }
+  return { passes, cl: null, stayDown: q.stayDown, ordered: 'as-is' };
+}
+
+// Walls = 'every level': the outline is profiled at every flat floor height (stepped parts), each wall segment down to
+// its own floor, so a boss on a plate gets a clean wall from its top to its base and the plate its own below.
+// Segments partition the depth, so nothing is cut twice; floors whose outline equals the next one down are merged.
+function contour2dLevels(ctx, mkLoops, bottom, top, climb) {
+  const { tool, q } = ctx;
+  const R = tool.diameter / 2, al = q.axialLeave;
+  const onion = Math.max(0, Number(q.onionSkin) || 0);
+  const sigOf = lbo => lbo.map(ls => ls.map(pts => {
+    let a = 0, x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    pts.forEach((p, i) => { const b = pts[(i + 1) % pts.length]; a += p[0] * b[1] - b[0] * p[1]; x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]); y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]); });
+    return [pts.length, a / 2, x0, y0, x1, y1];
+  }).sort((u, v) => u[2] - v[2] || u[3] - v[3] || u[1] - v[1]));
+  const same = (A, B) => A.length === B.length && A.every((ls, k) => ls.length === B[k].length && ls.every((u, i) => u.every((v, j) => Math.abs(v - B[k][i][j]) < (j === 0 ? 0.5 : 0.01))));
+  const floors = flatLevels(ctx.H).map(f => f.z).filter(z => z > bottom + 1e-3 && z < top - 1e-3).sort((a, b) => b - a);
+  floors.push(bottom);
+  const segs = [];
+  let zHi = top;
+  for (const f of floors) {
+    const isBottom = f === bottom;
+    const lbo = mkLoops(f + 1e-3);
+    if (!isBottom && !lbo.some(ls => ls.length)) { zHi = f + al; continue; } // nothing stands above this floor
+    const sig = sigOf(lbo), last = segs[segs.length - 1];
+    if (last && same(last.sig, sig)) { last.zLo = isBottom ? bottom + al + onion : f + al; last.bottom = isBottom; last.loops = lbo; continue; }
+    segs.push({ zHi, zLo: isBottom ? bottom + al + onion : f + al, loops: lbo, sig, bottom: isBottom });
+    zHi = f + al;
+  }
+  const tabTop = bottom + (Number(q.tabHeight) || 0);
+  const tabW = (Number(q.tabWidth) || 6) + 2 * R;
+  const picked = q.tabMode === 'picked' ? (q.tabPoints || []).map(p => [+p[0], +p[1]]) : null;
+  const passes = [];
+  for (const seg of segs) {
+    if (!(seg.zHi > seg.zLo + 1e-6)) continue;
+    const loopsByOff = seg.loops;
+    const levels = levelsFrom(seg.zHi, seg.zLo, contourStep(ctx, loopsByOff[loopsByOff.length - 1], seg.zLo));
+    if (seg.bottom && onion > 0 && q.finalThrough) levels.push(bottom + al);
+    let zPrev = seg.zHi;
+    for (const [li, z] of levels.entries()) {
+      for (const [oi, loops] of loopsByOff.entries()) for (const lp of loops) {
+        let pts = with3(lp, z);
+        if (q.tabs && z < tabTop) pts = applyTabs(pts, Number(q.tabCount) || 4, tabW, tabTop, 0.1, picked, ctx.fixtures, R);
+        const pass = { pts, closed: true, entry: 'ramp', zTop: zPrev, wall: true, climb };
+        passes.push(seg.bottom && li === levels.length - 1 && oi === loopsByOff.length - 1 ? springCopy(pass, q.springPasses) : pass);
+      }
+      zPrev = z;
+    }
   }
   return { passes, cl: null, stayDown: q.stayDown, ordered: 'as-is' };
 }
@@ -1062,6 +1114,20 @@ function mergeWaterlineLevels(ctx, levels) {
   return levels.filter((_, i) => keep[i]);
 }
 
+// Walls end at a flat floor: make sure there is a level exactly at the floor (plus axial leave) so the foot of every
+// wall is finished, never lower than floor + leave. A level that sits within 0.05 above one is moved onto it.
+function addFloorLevels(ctx, levels, top, bottom) {
+  if (!ctx.H || !ctx.tris || !exactTool(ctx, false)) return levels;
+  const al = ctx.q.axialLeave || 0, out = levels.slice();
+  for (const f of flatLevels(ctx.H)) {
+    const z = f.z + al;
+    if (!(z > bottom + 1e-3 && z < top - 1e-3)) continue;
+    const near = out.findIndex(l => l >= z - 1e-6 && l - z < 0.05);
+    if (near >= 0) out[near] = z; else out.push(z);
+  }
+  return [...new Set(out)].sort((a, b) => b - a);
+}
+
 function waterline(ctx, fp, levels, slopeMin, slopeMax, rampMode) {
   const { q } = ctx; const g = fp.Cl;
   const climb = q.direction !== 'conventional';
@@ -1306,6 +1372,35 @@ function pencil(ctx) {
   return { passes, cl: fp.Cl, stayDown: q.stayDown, ordered: 'nn' };
 }
 
+// Exact tool-centre path along the walls that rise from a flat floor at z (flat tools only): the mesh slice just above
+// the floor, grown by tool radius + radial leave, kept where it borders the floor's cleared cells (region, on grid g).
+// Returns [{ pts, closed }] oriented for climb/conventional, or null when the grid method should be used.
+function exactFloorWalls(ctx, z, region, g) {
+  const { q, stock } = ctx;
+  if (!exactTool(ctx, false)) return null;
+  try {
+    const { nx, ny } = g, r = 3;
+    const tmp = new Uint8Array(nx * ny), dil = new Uint8Array(nx * ny);
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) { let v = 0; for (let d = -r; d <= r && !v; d++) { const ii = i + d; if (ii >= 0 && ii < nx && region[j * nx + i + d]) v = 1; } tmp[j * nx + i] = v; }
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) { let v = 0; for (let d = -r; d <= r && !v; d++) { const jj = j + d; if (jj >= 0 && jj < ny && tmp[jj * nx + i]) v = 1; } dil[j * nx + i] = v; }
+    const keep = (x, y) => {
+      if (!inRect(stock, x, y, 0)) return false;
+      const i = Math.round((x - g.x0) / g.res), j = Math.round((y - g.y0) / g.res);
+      return i >= 0 && j >= 0 && i < nx && j < ny && dil[j * nx + i] === 1;
+    };
+    const climb = q.direction !== 'conventional';
+    const out = [];
+    // (+ the arc chord error: offset arcs are chords inside the true circle, and the tool must never touch the wall)
+    for (const l of exactLoops(ctx, z + 1e-3, ctx.tool.diameter / 2 + (q.radialLeave || 0) + arcTolOf(q), false)) {
+      for (const run of clipPolyline(densify(orientExact(l.pts, climb), g.res * 0.5, true), keep, true)) {
+        const pts = simplify(run.pts, EXACT_SIMPLIFY);
+        if (pts.length >= 2) out.push({ pts, closed: run.closed });
+      }
+    }
+    return out.length ? out : null;
+  } catch (e) { return null; }
+}
+
 function flatOps(ctx, full) {
   const { H, q, stock } = ctx;
   const Cl = offsetGrid(clMap(H, ctx.tool, q.radialLeave), 0);
@@ -1331,12 +1426,32 @@ function flatOps(ctx, full) {
     const offs = [];
     for (let d = g.res * 0.5, i = 0; d <= max && i < count; d += q.stepover, i++) offs.push(d);
     if (full) offs.reverse();
-    offs.forEach((d, oi) => { for (const c of isoLoops(B, g, d, g.res * 3)) {
-      const pass = { pts: with3(orient(simplify(c.pts, 0.005), fB, false, climb), f.z + q.axialLeave), closed: c.closed, entry: 'plunge', zTop: f.z + 1 };
-      if (c.closed && (full ? oi === offs.length - 1 : oi === 0)) { pass.wall = true; pass.climb = climb; }
-      // spring passes (flat): repeat the ring next to the wall (the last one, offsets run inside-out)
-      passes.push(full && oi === offs.length - 1 ? springCopy(pass, q.springPasses) : pass);
-    } });
+    // exact wall ring: the true offset of the wall by the tool radius, where it borders this floor
+    // (the grid ring next to the wall sits up to ~1.5 cells off it)
+    const ex = exactFloorWalls(ctx, f.z, region, g);
+    const near = ex ? nearChecker(ex.map(r => r.pts), 0.3 + g.res * 1.5) : null;
+    const z3 = f.z + q.axialLeave;
+    const pushExact = last => { for (const r of ex) {
+      const pass = { pts: with3(r.pts, z3), closed: r.closed, entry: 'plunge', zTop: f.z + 1 };
+      if (r.closed) { pass.wall = true; pass.climb = climb; }
+      passes.push(last ? springCopy(pass, q.springPasses) : pass);
+    } };
+    offs.forEach((d, oi) => {
+      const isWall = full ? oi === offs.length - 1 : oi === 0;
+      for (const c of isoLoops(B, g, d, g.res * 3)) {
+        const oriented = orient(simplify(c.pts, 0.005), fB, false, climb);
+        // the grid ring is replaced by the exact one wherever the two coincide
+        const parts = isWall && ex ? clipPolyline(densify(oriented, g.res * 0.5, c.closed), (x, y) => !near(x, y), c.closed).map(r => ({ pts: simplify(r.pts, 0.005), closed: r.closed })) : [{ pts: oriented, closed: c.closed }];
+        for (const r of parts) {
+          if (r.pts.length < 2) continue;
+          const pass = { pts: with3(r.pts, z3), closed: r.closed, entry: 'plunge', zTop: f.z + 1 };
+          if (r.closed && isWall) { pass.wall = true; pass.climb = climb; }
+          // spring passes (flat): repeat the ring next to the wall (the last one, offsets run inside-out)
+          passes.push(full && oi === offs.length - 1 ? springCopy(pass, q.springPasses) : pass);
+        }
+      }
+      if (isWall && ex) pushExact(full);
+    });
   }
   return { passes, cl: offsetGrid(Cl, q.axialLeave), stayDown: q.stayDown, ordered: full ? 'as-is' : 'nn' };
 }
@@ -1421,7 +1536,7 @@ export function runStrategy(type, ctx) {
       const fp = finishPrep(ctx, null);
       const top = q.top ?? part.zmax, bottom = q.bottom ?? part.zmin;
       let levels = levelsFrom(top, bottom, q.stepdown);
-      if (type === 'contour') levels = mergeWaterlineLevels(ctx, levels);
+      if (type === 'contour') levels = addFloorLevels(ctx, mergeWaterlineLevels(ctx, levels), top, bottom);
       let passes = waterline(ctx, fp, levels, Number(q.minSlope) || 0, q.maxSlope == null ? 90 : Number(q.maxSlope), type === 'ramp');
       if (type === 'contour' && q.springPasses && passes.length) {
         const zb = Math.min(...passes.map(p => p.level));
@@ -1434,7 +1549,7 @@ export function runStrategy(type, ctx) {
       const fpS = finishPrep({ ...ctx, q: { ...q, minSlope: 0, maxSlope: t + 2 } });
       const shallow = q.shallowMode === 'parallel' ? rasterPasses(ctx, fpS, 45, true) : scallopPasses(ctx, fpS);
       const fpA = finishPrep({ ...ctx, q: { ...q, minSlope: 0, maxSlope: 90 } });
-      const levels = mergeWaterlineLevels(ctx, levelsFrom(q.top ?? part.zmax, q.bottom ?? part.zmin, q.stepdown));
+      const levels = addFloorLevels(ctx, mergeWaterlineLevels(ctx, levelsFrom(q.top ?? part.zmax, q.bottom ?? part.zmin, q.stepdown)), q.top ?? part.zmax, q.bottom ?? part.zmin);
       const steep = waterline(ctx, fpA, levels, t, 90, false);
       return { passes: [...shallow, ...steep], cl: fpA.Cl, stayDown: q.stayDown, ordered: 'nn' };
     }

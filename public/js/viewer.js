@@ -37,14 +37,16 @@ const OutlineShader = {
       o[4] = vec2(0.7071, 0.7071); o[5] = vec2(-0.7071, 0.7071); o[6] = vec2(0.7071, -0.7071); o[7] = vec2(-0.7071, -0.7071);
       float d0 = lin(vUv); vec3 n0 = texture2D(tNormal, vUv).xyz * 2.0 - 1.0;
       float e = 0.0;
-      for (int i = 0; i < 8; i++) {
-        vec2 uv = vUv + o[i] * texel * 1.5;
+      // two rings (1 px and 2 px) so a crease thinner than a pixel is always caught: one ring alone
+      // misses it in places and the edge line looks dashed
+      for (int i = 0; i < 16; i++) {
+        vec2 uv = vUv + o[i - (i / 8) * 8] * texel * (i < 8 ? 1.0 : 2.0);
         float d = lin(uv); vec3 n = texture2D(tNormal, uv).xyz * 2.0 - 1.0;
         // depth jump relative to distance, tolerant of surfaces seen at grazing angles
-        float slope = abs(dot(n0, vec3(o[i], 0.0)));
+        float slope = abs(dot(n0, vec3(o[i - (i / 8) * 8], 0.0)));
         float dj = abs(d - d0) / (d0 * (0.006 + 0.03 * slope));
         e = max(e, smoothstep(1.0, 2.0, dj));
-        e = max(e, smoothstep(0.2, 0.55, 1.0 - dot(n0, n)));
+        e = max(e, smoothstep(0.35, 0.7, 1.0 - dot(n0, n)));
       }
       c.rgb *= 1.0 - strength * e;
       gl_FragColor = c;
@@ -135,6 +137,45 @@ export class Viewer {
       Object.assign(this, { composer: comp, gtaoPass: gtao, outlinePass: outline, fxaaPass: fxaa });
     } catch (err) { console.warn('post-processing unavailable', err); this.composer = null; }
   }
+  // Drag helper: hitTest(ray) decides whether a left press grabs something; while dragging, the pointer is projected
+  // onto the horizontal plane z = planeZ (setupGroup-local coordinates) and onMove(point, ev) gets a THREE.Vector3.
+  enableDrag({ hitTest, onStart, onMove, onEnd, planeZ = 0 }) {
+    this.disableDrag();
+    const el = this.renderer.domElement, ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), pt = new THREE.Vector3(), plane = new THREE.Plane(), inv = new THREE.Matrix4();
+    let active = false, wasEnabled = true;
+    const project = ev => {
+      const r = el.getBoundingClientRect();
+      ndc.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
+      ray.setFromCamera(ndc, this.camera);
+      this.setupGroup.updateWorldMatrix(true, false);
+      inv.copy(this.setupGroup.matrixWorld).invert();
+      const local = new THREE.Ray(ray.ray.origin.clone().applyMatrix4(inv), ray.ray.direction.clone().transformDirection(inv));
+      plane.set(new THREE.Vector3(0, 0, 1), -planeZ);
+      return local.intersectPlane(plane, pt) ? pt : null;
+    };
+    const down = ev => {
+      if (ev.button !== 0) return;
+      const r = el.getBoundingClientRect();
+      ndc.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
+      ray.setFromCamera(ndc, this.camera);
+      if (!hitTest(ray)) return;
+      active = true; wasEnabled = this.controls.enabled; this.controls.enabled = false;
+      ev.stopPropagation();
+      try { el.setPointerCapture(ev.pointerId); } catch {}
+      const p = project(ev); if (p && onStart) onStart(p.clone());
+    };
+    const move = ev => { if (!active) return; const p = project(ev); if (p && onMove) onMove(p.clone(), ev); };
+    const up = ev => {
+      if (!active) return;
+      active = false; this.controls.enabled = wasEnabled;
+      ev.stopPropagation();
+      try { el.releasePointerCapture(ev.pointerId); } catch {}
+      if (onEnd) onEnd();
+    };
+    el.addEventListener('pointerdown', down, true); el.addEventListener('pointermove', move, true); el.addEventListener('pointerup', up, true);
+    this._drag = () => { el.removeEventListener('pointerdown', down, true); el.removeEventListener('pointermove', move, true); el.removeEventListener('pointerup', up, true); if (active) this.controls.enabled = wasEnabled; };
+  }
+  disableDrag() { if (this._drag) { this._drag(); this._drag = null; } }
   setEffects(on) {
     this.effects = !!on;
     try { localStorage.setItem('datum.effects', on ? '1' : '0'); } catch {}

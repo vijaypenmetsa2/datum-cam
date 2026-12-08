@@ -8,6 +8,8 @@ const STOCK_LIN = lin(0.78, 0.6, 0.38);   // untouched tan stock
 const GOUGE_LIN = lin(1, 0.15, 0.15);
 const CUT_TOP = lin(0.604, 0.639, 0.678);  // machined aluminium #9aa3ad
 const CUT_DEEP = lin(0.42, 0.45, 0.49);    // darker with depth
+const LEFT_LIN = lin(0.851, 0.643, 0.255); // leftover material #d9a441
+const LEFT_MIX = 0.6;
 
 export class StockSim {
   constructor(stock, maxCells = 2000000) {
@@ -19,6 +21,8 @@ export class StockSim {
     this.rx = w / (this.nx - 1); this.ry = h / (this.ny - 1);
     this.h = new Float32Array(this.nx * this.ny).fill(stock.zmax);
     this.dx = new Float32Array(this.nx * this.ny); this.dy = new Float32Array(this.nx * this.ny); // sub-cell wall offsets (mm)
+    this.wnx = new Float32Array(this.nx * this.ny); this.wny = new Float32Array(this.nx * this.ny); // exact wall direction (unit XY, into the cut) for shading
+    this.showLeftover = false;
     this.deep = new Uint8Array(this.nx * this.ny); // floor cell already seen well inside a cutter: no wall offset
     this.owner = new Int16Array(this.nx * this.ny).fill(-1); // which timeline entry last cut each cell
     this.cur = -1;
@@ -120,8 +124,10 @@ export class StockSim {
   }
 
   // remember the current stock as the starting point for rewinds
-  snapshot() { this.base = this.h.slice(); this.baseDeep = this.deep.slice(); this.baseDx = this.dx.slice(); this.baseDy = this.dy.slice(); this.markAllDirty(); }
-  reset() { if (this.base) { this.h.set(this.base); this.dx.set(this.baseDx); this.dy.set(this.baseDy); this.deep.set(this.baseDeep); } else { this.h.fill(this.stock.zmax); this.dx.fill(0); this.dy.fill(0); this.deep.fill(0); } this.owner.fill(-1); this.markAllDirty(); this.sync(this.lastPartHeight); }
+  snapshot() { this.base = this.h.slice(); this.baseDeep = this.deep.slice(); this.baseDx = this.dx.slice(); this.baseDy = this.dy.slice(); this.baseWnx = this.wnx.slice(); this.baseWny = this.wny.slice(); this.markAllDirty(); }
+  // mask (optional, from leftoverReport): exactly which cells to tint; without it, any cell > 0.05 above the part
+  setShowLeftover(on, mask = this.leftMask) { this.showLeftover = !!on; this.leftMask = mask || null; this.markAllDirty(); }
+  reset() { if (this.base) { this.h.set(this.base); this.dx.set(this.baseDx); this.dy.set(this.baseDy); this.wnx.set(this.baseWnx); this.wny.set(this.baseWny); this.deep.set(this.baseDeep); } else { this.h.fill(this.stock.zmax); this.dx.fill(0); this.dy.fill(0); this.wnx.fill(0); this.wny.fill(0); this.deep.fill(0); } this.owner.fill(-1); this.markAllDirty(); this.sync(this.lastPartHeight); }
   heightAt(x, y) {
     const i = Math.round((x - this.stock.xmin) / this.rx), j = Math.round((y - this.stock.ymin) / this.ry);
     if (i < 0 || j < 0 || i >= this.nx || j >= this.ny) return -Infinity;
@@ -156,7 +162,7 @@ export class StockSim {
 
   _sweep(ax, ay, az, bx, by, bz, flat) {
     const s = this.stock, R = this.R, prof = this.prof;
-    const { nx, ny, h, rx, ry, dx, dy, owner, deep } = this;
+    const { nx, ny, h, rx, ry, dx, dy, wnx, wny, owner, deep } = this;
     const res = Math.min(rx, ry), M = R + res, M2 = M * M, R2 = R * R, maxOff = 1.0 * res;
     const Rin = Math.max(0, R - res), Rin2 = Rin * Rin, top = s.zmax - 1e-4;
     const i0 = Math.max(0, Math.ceil((Math.min(ax, bx) - M - s.xmin) / rx)), i1 = Math.min(nx - 1, Math.floor((Math.max(ax, bx) + M - s.xmin) / rx));
@@ -188,16 +194,16 @@ export class StockSim {
           if (zz < hk) { h[idx] = zz; owner[idx] = this.cur; lowered = true; deep[idx] = 0; }
           else if (!(zz <= hk + 1e-4 && zz < top) || deep[idx]) continue;
           if (d2 <= Rin2) deep[idx] = 1;
-          let ox = 0, oy = 0;
+          let ox = 0, oy = 0, nxw = 0, nyw = 0;
           if (d2 > Rin2) {
             const rho = Math.sqrt(d2);
-            if (rho > 1e-9) { const m = Math.min(R - rho, maxOff) / rho; ox = cx * m; oy = cy * m; }
+            if (rho > 1e-9) { const m = Math.min(R - rho, maxOff) / rho; ox = cx * m; oy = cy * m; nxw = -cx / rho; nyw = -cy / rho; }
           }
           const k = idx;
           if (!lowered && (d2 > Rin2 ? ox * ox + oy * oy <= dx[k] * dx[k] + dy[k] * dy[k] : dx[k] === 0 && dy[k] === 0)) continue;
           if (i === 0 && ox < 0) ox = 0; else if (i === nx - 1 && ox > 0) ox = 0;
           if (j === 0 && oy < 0) oy = 0; else if (j === ny - 1 && oy > 0) oy = 0;
-          dx[k] = ox; dy[k] = oy;
+          dx[k] = ox; dy[k] = oy; wnx[k] = nxw; wny[k] = nyw;
         } else {
           const zEdge = (point ? zlow : az + ez * t) + profR;
           if (!(zEdge < hk - 1e-4)) continue;
@@ -207,7 +213,7 @@ export class StockSim {
           if (i === 0 && ox < 0) ox = 0; else if (i === nx - 1 && ox > 0) ox = 0;
           if (j === 0 && oy < 0) oy = 0; else if (j === ny - 1 && oy > 0) oy = 0;
           if (ox === dx[idx] && oy === dy[idx]) continue;
-          dx[idx] = ox; dy[idx] = oy;
+          dx[idx] = ox; dy[idx] = oy; wnx[idx] = -cx / rho; wny[idx] = -cy / rho;
         }
         if (i < ci0) ci0 = i; if (i > ci1) ci1 = i; if (j < cj0) cj0 = j; if (j > cj1) cj1 = j;
       }
@@ -231,7 +237,7 @@ export class StockSim {
     const top = stock.zmax, zmin = stock.zmin, span = Math.max(1, stock.zmax - stock.zmin);
     const P = pos.array, C = colors.array, N = normals.array, BC = this.bcolors.array;
     let wallTouched = false;
-    const { dx, dy } = this;
+    const { dx, dy, wnx, wny } = this, left = this.showLeftover, lmask = this.leftMask;
     const kx = 1 / (8 * rx), ky = 1 / (8 * ry);
     for (let j = j0; j <= j1; j++) {
       for (let i = i0; i <= i1; i++) {
@@ -240,7 +246,11 @@ export class StockSim {
         let r, g, b;
         if (hk >= top - 1e-4) { r = STOCK_LIN.r; g = STOCK_LIN.g; b = STOCK_LIN.b; }          // untouched stock
         else { const u = Math.min(1, (top - hk) / span); r = CUT_TOP.r + (CUT_DEEP.r - CUT_TOP.r) * u; g = CUT_TOP.g + (CUT_DEEP.g - CUT_TOP.g) * u; b = CUT_TOP.b + (CUT_DEEP.b - CUT_TOP.b) * u; }
-        if (partHeight && partHeight(k) - hk > 0.05) { r = GOUGE_LIN.r; g = GOUGE_LIN.g; b = GOUGE_LIN.b; } // gouge
+        if (partHeight) {
+          const ph = partHeight(k);
+          if (ph - hk > 0.05) { r = GOUGE_LIN.r; g = GOUGE_LIN.g; b = GOUGE_LIN.b; } // gouge
+          else if (left && (lmask ? lmask[k] : ph > -Infinity && hk - ph > 0.05)) { r += (LEFT_LIN.r - r) * LEFT_MIX; g += (LEFT_LIN.g - g) * LEFT_MIX; b += (LEFT_LIN.b - b) * LEFT_MIX; } // material left
+        }
         C[c4] = r; C[c4 + 1] = g; C[c4 + 2] = b; C[c4 + 3] = thru ? 0 : 1;
         BC[c4 + 3] = thru ? 0 : 1;
         if (i === 0 || j === 0 || i === nx - 1 || j === ny - 1) {
@@ -254,13 +264,26 @@ export class StockSim {
         // geometry normal: Sobel gradient of the (clamped, border-extended) height grid
         const im = i > 0 ? i - 1 : 0, ip = i < nx - 1 ? i + 1 : nx - 1, jm = j > 0 ? j - 1 : 0, jp = j < ny - 1 ? j + 1 : ny - 1;
         const rm = jm * nx, r0 = j * nx, rp = jp * nx;
-        const a00 = h[rm + im] < zmin ? zmin : h[rm + im], a10 = h[rm + i] < zmin ? zmin : h[rm + i], a20 = h[rm + ip] < zmin ? zmin : h[rm + ip];
-        const a01 = h[r0 + im] < zmin ? zmin : h[r0 + im], a21 = h[r0 + ip] < zmin ? zmin : h[r0 + ip];
-        const a02 = h[rp + im] < zmin ? zmin : h[rp + im], a12 = h[rp + i] < zmin ? zmin : h[rp + i], a22 = h[rp + ip] < zmin ? zmin : h[rp + ip];
+        // both rim and foot vertices of a wall get the wall normal, so the one-cell wall face is lit evenly
+        // (a flat rim normal would blend the wall from "up" to "sideways" and make every edge look rounded)
+        const ch = q => (q < zmin ? zmin : q);
+        const a00 = ch(h[rm + im]), a10 = ch(h[rm + i]), a20 = ch(h[rm + ip]);
+        const a01 = ch(h[r0 + im]), a21 = ch(h[r0 + ip]);
+        const a02 = ch(h[rp + im]), a12 = ch(h[rp + i]), a22 = ch(h[rp + ip]);
         const gx = ((a20 + 2 * a21 + a22) - (a00 + 2 * a01 + a02)) * kx * (ip > im ? 2 / (ip - im) : 1);
         const gy = ((a02 + 2 * a12 + a22) - (a00 + 2 * a10 + a20)) * ky * (jp > jm ? 2 / (jp - jm) : 1);
         const il = 1 / Math.sqrt(gx * gx + gy * gy + 1);
-        N[v] = -gx * il; N[v + 1] = -gy * il; N[v + 2] = il;
+        // steep: exact wall direction from the cutter (this cell's, else a neighbour's: the rim cell of a wall
+        // is often just outside the cutter) with the Sobel slope; avoids grid-staircase stripes on round walls
+        let wk = -1;
+        if (il < 0.3) {
+          if (wnx[k] !== 0 || wny[k] !== 0) wk = k;
+          else for (const q of [r0 + im, r0 + ip, rm + i, rp + i, rm + im, rm + ip, rp + im, rp + ip]) if (wnx[q] !== 0 || wny[q] !== 0) { wk = q; break; }
+        }
+        if (wk >= 0 && wnx[wk] * gx + wny[wk] * gy <= 0) {
+          const hm = Math.sqrt(1 - il * il);
+          N[v] = wnx[wk] * hm; N[v + 1] = wny[wk] * hm; N[v + 2] = il;
+        } else { N[v] = -gx * il; N[v + 1] = -gy * il; N[v + 2] = il; }
       }
     }
     // rows are contiguous in the PlaneGeometry: one range per attribute covering the spanned rows

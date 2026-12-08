@@ -8,6 +8,8 @@
 //    extents. Z: tipZRange(spec).bottom = bed.z (tool tip touches the bed with Z fully down);
 //    top = bottom + travel.z. Parts taller than the clearance are flagged by gantryClearanceIssue.
 //    The spindle hangs in FRONT of the beam (lower Y); its bottom sits toolStickout above the tip.
+//  - Z plate (in zGroup) is level with the X beam: Z span [beam bottom - 10, beam top + 20]. The spindle
+//    hangs from it (top reaches >= 25% into the plate) and always reaches down to the tool top.
 //  - HOME pose = tool tip at (envelope.min.x, envelope.min.y, envelope.max.z) = Z fully up.
 //    Rig groups are positioned at 0 at home; machinePose() gives offsets relative to home.
 //  - gantry: yGroup (uprights+beam) moves +dy, xGroup (carriage) +dx, zGroup (spindle) +dz.
@@ -204,15 +206,17 @@ export function buildMachine(THREE, spec) {
   box(gantryParent, 'gantry', bx1 - upright.w, uy0, frame.h, bx1, uy1, beamTop, 'upright');
   box(gantryParent, 'gantry', bx0, by0, beamBottom, bx1, by1, beamTop, 'beam');
 
-  // Z carriage on the beam front face (xGroup, moves in X)
-  const sBottom = tipTop + spec.toolStickout;
-  const sTop = sBottom + spindle.len;
   // X carriage: a plate on the beam's front face, always covering the beam height
   const cz0 = Math.min(beamBottom - 20, beamTop + 20 - carriage.h), cz1 = Math.max(beamTop + 20, cz0 + carriage.h);
   box(xGroup, 'carriage', h.x - carriage.w / 2, by0 - carriage.d / 2, cz0, h.x + carriage.w / 2, by0, cz1, 'carriage');
-  // Z plate (rides with the spindle) between the carriage and the spindle
-  box(zGroup, 'carriage', h.x - carriage.w * 0.4, by0 - carriage.d, sBottom + spindle.len * 0.1, h.x + carriage.w * 0.4, by0 - carriage.d / 2, sTop + 40, 'zplate');
-  // spindle + collet + tool (zGroup, moves in Z)
+  // Z plate (zGroup, moves in Z) level with the X beam, between the carriage and the spindle
+  // (on tall-Z machines the spindle sits above the beam at Z-up, so the plate also reaches up to hold it)
+  const plateBottom = beamBottom - 10, plateTop = Math.max(beamTop + 20, tipTop + spec.toolStickout + 0.2 * spindle.len);
+  box(zGroup, 'carriage', h.x - carriage.w * 0.4, by0 - carriage.d, plateBottom, h.x + carriage.w * 0.4, by0 - carriage.d / 2, plateTop, 'zplate');
+  // spindle + collet + tool (zGroup, moves in Z). The spindle bottom sits toolStickout above the tip;
+  // its top reaches at least 25% into the plate so it visibly hangs from it.
+  const sBottom = tipTop + spec.toolStickout;
+  const sTop = Math.max(sBottom + spindle.len, plateBottom + 0.25 * (plateTop - plateBottom));
   cyl(zGroup, 'spindle', h.x, h.y, sBottom, sTop, spindle.dia / 2, 'spindle');
   cyl(zGroup, 'spindle', h.x, h.y, tipTop + spec.toolStickout * 0.5, sBottom, Math.min(14, spindle.dia / 3), 'collet');
   cyl(zGroup, 'carriage', h.x, h.y, tipTop, sBottom, TOOL_DIA / 2, 'tool');

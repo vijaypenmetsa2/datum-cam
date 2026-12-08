@@ -14,12 +14,14 @@ import * as nc from './ncsender.js';
 import { smartOrder, findThinWalls, toolChanges } from './order.js';
 import { initUpdater } from './updater.js';
 import { buildMachine, normalizeSpec, specFromNumbers, envelopeOf, gantryClearanceIssue } from './machinemodel.js';
+import { leftoverReport } from './cam/leftover.js';
 import { sliceAbove, offsetRegion, SCALE as SLICE_SCALE } from './cam/slice.js';
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const uid = () => Math.random().toString(36).slice(2, 9);
 const fmtTime = s => { s = Math.round(s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), ss = s % 60; return h ? `${h}:${String(m).padStart(2, '0')}:${String(ss).padStart(2, '0')}` : `${m}:${String(ss).padStart(2, '0')}`; };
+let movePartOn = false;   // Setup → Position on machine: dragging the part on the bed
 const num = v => (v === '' || v == null || Number.isNaN(Number(v))) ? null : Number(v);
 
 // icon placeholders in static HTML
@@ -129,9 +131,18 @@ function wcsPoint() {
     default: return [s.xmin, s.ymin, s.zmax];
   }
 }
+// Stock position on the bed (mm from the front-left corner of travel). Per project; centred when never set.
+function placementOf() {
+  if (!Array.isArray(state.placement)) {
+    const s = stockBox(), e = state.machine.envelope;
+    if (!s) return [0, 0]; // no part yet: don't lock in a position, centre it once the part is loaded
+    state.placement = [Math.max(0, ((e.max[0] - e.min[0]) - (s.xmax - s.xmin)) / 2), Math.max(0, ((e.max[1] - e.min[1]) - (s.ymax - s.ymin)) / 2)];
+  }
+  return state.placement;
+}
 function machineOffset() {
   const s = stockBox() || { xmin: 0, ymin: 0, zmin: 0 };
-  const e = state.machine.envelope, p = state.machine.placement;
+  const e = state.machine.envelope, p = placementOf();
   return new THREE.Vector3(s.xmin - (e.min[0] + +p[0]), s.ymin - (e.min[1] + +p[1]), s.zmin - +state.machine.tableZ);
 }
 
@@ -139,17 +150,17 @@ function machineOffset() {
 // Global (shared by every project): machine, tools, AI choice, post, view, theme.
 // Per project: part, stock, material, operations, chat. Each project keeps its part file in IndexedDB.
 const GLOBAL_KEYS = ['provider', 'machine', 'tools', 'post', 'view', 'models', 'theme', 'settings', 'cutLog'];
-const PER_PROJECT = ['part', 'stock', 'material', 'ops', 'selected', 'chat', 'summary', 'lastPlan', 'fixtures'];
+const PER_PROJECT = ['part', 'stock', 'material', 'ops', 'selected', 'chat', 'summary', 'lastPlan', 'fixtures', 'placement'];
 const DEFAULT_STOCK = () => ({ mode: 'offset', side: 2, top: 1, bottom: 0, fixed: [100, 100, 25], wcs: 'top-front-left' });
 const projects = { list: [], active: null };
 const runtime = new Map();            // live state of projects opened this session → instant switching
 const partKey = id => `part:${id}`;
 const activeProject = () => projects.list.find(p => p.id === projects.active);
-const freshProject = () => ({ part: null, stock: DEFAULT_STOCK(), material: state.material || 'Aluminum 6061', ops: [], selected: 'setup', chat: [], summary: null, lastPlan: null, fixtures: [] });
+const freshProject = () => ({ part: null, stock: DEFAULT_STOCK(), material: state.material || 'Aluminum 6061', ops: [], selected: 'setup', chat: [], summary: null, lastPlan: null, fixtures: [], placement: null });
 
 function serializeProject() {
   return {
-    stock: state.stock, material: state.material, chat: state.chat.slice(-60), fixtures: state.fixtures,
+    stock: state.stock, material: state.material, chat: state.chat.slice(-60), fixtures: state.fixtures, placement: state.placement,
     ops: state.ops.map(op => ({ id: op.id, type: op.type, name: op.name, toolId: op.toolId, params: op.params, feeds: op.feeds, visible: op.visible, reason: op.reason })),
     part: state.part ? { name: state.part.name, units: state.part.units, upAxis: state.part.upAxis, rotation: state.part.rotation } : null,
   };
@@ -190,7 +201,7 @@ async function restore() {
 
 async function switchProject(id) {
   if (id === projects.active) return;
-  stopSim(); stopPick(); closeMenus();
+  stopSim(); stopPick(); closeMenus(); if (movePartOn) setMovePart(false);
   if (projects.active && projects.list.some(p => p.id === projects.active)) {
     persist();
     const snap = {}; for (const k of PER_PROJECT) snap[k] = state[k];
@@ -214,6 +225,7 @@ async function switchProject(id) {
       if (saved.material) state.material = saved.material;
       state.chat = saved.chat || [];
       state.fixtures = saved.fixtures || [];
+      state.placement = Array.isArray(saved.placement) ? saved.placement : (Array.isArray(state.machine.placement) ? [...state.machine.placement] : null); // older projects: the old global stock position
       state.ops = (saved.ops || []).map(op => ({ ...op, moves: null, status: 'pending', warnings: [] }));
       if (saved.part) {
         const pf = await store.get(partKey(id));
@@ -477,6 +489,7 @@ function renderTree() {
 
 function select(id) {
   state.selected = id;
+  if (movePartOn && id !== 'setup') setMovePart(false);
   if (state.picking && state.picking.opId !== id) stopPick();
   viewer.highlight(opById(id) ? id : null);
   const op = opById(id);
@@ -611,6 +624,7 @@ function renderSetupProps(P) {
       <label>Work origin (G54)</label><div style="display:flex;gap:4px"><select id="sWcs" style="flex:1;min-width:0">${Object.keys(ZERO_SPOTS).map(w => `<option value="${w}" ${w === s.wcs ? 'selected' : ''}>${ZERO_SPOTS[w].label}</option>`).join('')}</select><button id="zeroBtn" title="Zero-point wizard">${icon('pick', 14)}</button></div>
       ${state.part ? `<label>Real stock thickness<small>Measured — updates every operation</small></label><div style="display:flex;gap:4px"><div class="unit" style="flex:1"><input id="sThk" value="${stockThickness().toFixed(2)}" /><span>mm</span></div><button id="sThkGo" title="Apply and regenerate">${icon('check', 14)}</button></div>` : ''}
     </div>
+    ${positionBoxHtml()}
     ${state.part ? `<div class="box"><h4>CLAMPS &amp; KEEP-OUT ZONES</h4>
       ${(state.fixtures || []).map((fx, i) => `<div class="fx-row">
         <select data-fx="${i}" data-k="kind"><option value="clamp" ${fx.kind !== 'keep-out' ? 'selected' : ''}>Clamp</option><option value="keep-out" ${fx.kind === 'keep-out' ? 'selected' : ''}>Keep out</option></select>
@@ -665,6 +679,89 @@ function renderSetupProps(P) {
   P.querySelector('#planBtn').onclick = openPlanDialog;
   const cb = P.querySelector('#clearBtn'); if (cb) cb.onclick = clearSetup;
   const sm = P.querySelector('#simAllBtn'); if (sm) sm.onclick = () => startSim();
+  bindPositionBox(P);
+}
+
+// ---- position of the stock on the machine bed (per project)
+const posFmt = v => String(Math.round(v * 100) / 100);
+function positionBoxHtml() {
+  if (!state.part) return '';
+  const p = placementOf();
+  return `<div class="box"><h4>POSITION ON MACHINE</h4>
+    <div class="fields" style="padding:0">
+      <label>X from front-left</label><div class="unit"><input id="posX" value="${posFmt(p[0])}" /><span>mm</span></div>
+      <label>Y from front-left</label><div class="unit"><input id="posY" value="${posFmt(p[1])}" /><span>mm</span></div>
+    </div>
+    <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap"><button id="posCenter">Center on bed</button><button id="posCorner">Front-left corner</button><button id="posMove" class="${movePartOn ? 'primary' : ''}" title="Drag the part on the bed in the 3D view">${icon('pick', 14)}Move part</button></div>
+    <p class="bad-txt" id="posWarn" style="margin:6px 0 0;font-size:12px">${esc(positionWarning())}</p>
+    <p class="muted-p" style="margin:6px 0 0">Distance from the front-left corner of the machine’s travel to the stock’s front-left corner. “Move part” lets you drag it in the 3D view (Shift = fine).</p></div>`;
+}
+function positionWarning() {
+  const s = stockBox(); if (!s) return '';
+  const e = state.machine.envelope, p = placementOf(), out = [];
+  const w = s.xmax - s.xmin, l = s.ymax - s.ymin, tx = e.max[0] - e.min[0], ty = e.max[1] - e.min[1];
+  if (p[0] < -1e-6 || p[0] + w > tx + 1e-6) out.push(`X (stock ${w.toFixed(0)} mm, travel ${tx.toFixed(0)} mm)`);
+  if (p[1] < -1e-6 || p[1] + l > ty + 1e-6) out.push(`Y (stock ${l.toFixed(0)} mm, travel ${ty.toFixed(0)} mm)`);
+  return out.length ? `The stock goes outside the machine’s travel in ${out.join(' and ')}.` : '';
+}
+function clampPlacement(x, y) {
+  const s = stockBox(), e = state.machine.envelope; if (!s) return [x, y];
+  const mx = Math.max(0, (e.max[0] - e.min[0]) - (s.xmax - s.xmin)), my = Math.max(0, (e.max[1] - e.min[1]) - (s.ymax - s.ymin));
+  return [Math.min(Math.max(0, x), mx), Math.min(Math.max(0, y), my)];
+}
+function posUiRefresh() {
+  const p = placementOf(), X = $('#posX'), Y = $('#posY'), W = $('#posWarn');
+  if (X && document.activeElement !== X) X.value = posFmt(p[0]);
+  if (Y && document.activeElement !== Y) Y.value = posFmt(p[1]);
+  if (W) W.textContent = positionWarning();
+}
+function placementChanged() { posUiRefresh(); refreshScene(); persistSoon(); } // toolpaths are in part coordinates: only the machine moves, nothing to regenerate
+function bindPositionBox(P) {
+  const X = P.querySelector('#posX'), Y = P.querySelector('#posY'); if (!X) return;
+  const apply = () => { const p = placementOf(); p[0] = Number(X.value) || 0; p[1] = Number(Y.value) || 0; placementChanged(); };
+  X.onchange = Y.onchange = apply;
+  P.querySelector('#posCenter').onclick = () => {
+    const s = stockBox(), e = state.machine.envelope;
+    state.placement = [Math.max(0, ((e.max[0] - e.min[0]) - (s.xmax - s.xmin)) / 2), Math.max(0, ((e.max[1] - e.min[1]) - (s.ymax - s.ymin)) / 2)];
+    placementChanged();
+  };
+  P.querySelector('#posCorner').onclick = () => { state.placement = [0, 0]; placementChanged(); };
+  P.querySelector('#posMove').onclick = () => { setMovePart(!movePartOn); renderProps(); };
+}
+function setMovePart(on) {
+  movePartOn = !!(on && state.part);
+  viewer.disableDrag();
+  if (!movePartOn) return;
+  if (!state.view.machine) { state.view.machine = true; refreshScene(); }
+  const sb = stockBox();
+  let p0 = null, start = null, raf = 0;
+  viewer.enableDrag({
+    planeZ: sb.zmin,
+    hitTest(ray) {
+      const b = stockBox(); if (!b) return false;
+      viewer.setupGroup.updateWorldMatrix(true, false);
+      const r = ray.ray.clone().applyMatrix4(viewer.setupGroup.matrixWorld.clone().invert());
+      return !!r.intersectBox(new THREE.Box3(new THREE.Vector3(b.xmin, b.ymin, b.zmin), new THREE.Vector3(b.xmax, b.ymax, b.zmax)), new THREE.Vector3());
+    },
+    // The part stays put in the scene and the machine moves under it. To make it feel like the part is being
+    // dragged across the bed, the camera moves with the machine: the bed looks still and the part follows the
+    // mouse. The cursor is tracked in machine coordinates (scene point minus the machine's offset).
+    onStart(p) { const o = machineOffset(); start = { x: p.x - o.x, y: p.y - o.y }; p0 = [...placementOf()]; },
+    onMove(p, ev) {
+      if (!start) return;
+      const o1 = machineOffset(), mx = p.x - o1.x, my = p.y - o1.y;
+      const q = ev.shiftKey ? 10 : 1;
+      const [x, y] = clampPlacement(Math.round((p0[0] + (mx - start.x)) * q) / q, Math.round((p0[1] + (my - start.y)) * q) / q);
+      state.placement = [x, y];
+      const o2 = machineOffset(), dx = o2.x - o1.x, dy = o2.y - o1.y;
+      viewer.camera.position.x += dx; viewer.camera.position.y += dy;
+      viewer.controls.target.x += dx; viewer.controls.target.y += dy;
+      viewer.setMachineOffset(o2);
+      posUiRefresh();
+      if (!raf) raf = requestAnimationFrame(() => { raf = 0; refreshScene(); });
+    },
+    onEnd() { start = null; persist(); },
+  });
 }
 
 function renderMachineProps(P) {
@@ -707,6 +804,7 @@ function fixturesChanged(rerender) {
 }
 
 function setupChanged() {
+  if (movePartOn) setMovePart(false);
   for (const op of state.ops) op.status = 'pending';
   state.summary = null;
   refreshScene(); renderTree(); renderProps(); persistSoon();
@@ -1107,7 +1205,7 @@ function startSim(only) {
   const usable = o => o.status === 'ok' && o.moves?.length && o.visible !== false;
   const list = (only || state.ops).filter(usable);
   if (!list.length) return toast('Generate toolpaths first', 'warn');
-  stopSim();
+  stopSim(); if (movePartOn) setMovePart(false);
   const sb = stockBox();
   const entries = list.map(o => ({ op: o, tool: toolById(o.toolId), moves: o.moves, feeds: o.feeds, seconds: o.stats?.seconds }));
   const tl = new Timeline(entries, state.machine.limits.rapid);
@@ -1139,7 +1237,8 @@ function startSim(only) {
   const tmp = new Float32Array(raw.length), partZ = new Float32Array(raw.length);
   for (let j = 0; j < ss.ny; j++) for (let i = 0; i < ss.nx; i++) { let m = Infinity; for (let d = -rad; d <= rad; d++) { const ii = i + d; if (ii >= 0 && ii < ss.nx) m = Math.min(m, raw[j * ss.nx + ii]); } tmp[j * ss.nx + i] = m; }
   for (let j = 0; j < ss.ny; j++) for (let i = 0; i < ss.nx; i++) { let m = Infinity; for (let d = -rad; d <= rad; d++) { const jj = j + d; if (jj >= 0 && jj < ss.ny) m = Math.min(m, tmp[jj * ss.nx + i]); } partZ[j * ss.nx + i] = m; }
-  sim = { tl, ss, t: 0, idx: 0, playing: true, ei: -1, partZ, gouge: 0, fx: fixtureBoxes(), clamps: [], holder: [], seen: new Set() };
+  { const lk = $('#simLeft'); if (lk) lk.checked = false; }
+  sim = { tl, ss, t: 0, idx: 0, playing: true, ei: -1, partZ, partRaw: raw, partRes: Hp.res, gouge: 0, fx: fixtureBoxes(), clamps: [], holder: [], seen: new Set() };
   viewer.setSimMesh(state.view.stock ? ss.group : null);
   $('#simbar').classList.add('on');
   state._viewBefore = { part: state.view.part, stock: state.view.stock };
@@ -1187,7 +1286,7 @@ function advanceSim(t) {
     sim.idx++;
   }
   sim.tDone = t;
-  ss.sync(k => intendedCell(k) ? -Infinity : sim.partZ[k]);
+  ss.sync(simPartZ);
   $('#simSlider').value = Math.round(1000 * t / Math.max(1e-9, tl.total));
   $('#simTime').textContent = `${fmtTime(t)} / ${fmtTime(tl.total)}`;
   const e = tl.entries[sim.ei];
@@ -1227,8 +1326,17 @@ function finishSimReport() {
   }
   // ignore single-cell specks (grid noise along sharp edges)
   for (const [id, g] of gouges) if (g.cells < 3 && g.depth < 0.3) gouges.delete(id);
-  showSimReport({ gouges, clamps: sim.clamps, holder: sim.holder });
+  // material still standing above the finished part (walls / floors), shown amber on the stock
+  // true part heights here (partZ is shrunk 0.4 mm for gouge tolerance and would read wall tops as leftover)
+  const left = leftoverReport({ h: ss.h, partZ: sim.partRaw, nx: ss.nx, ny: ss.ny, res: ss.res, edge: Math.max(ss.rx, sim.partRes || 0), intended: intendedCell });
+  sim.leftover = left;
+  const bad = left.walls.maxMm > 0.05 || left.floors.maxMm > 0.05;
+  const lk = $('#simLeft'); if (lk) lk.checked = bad;
+  ss.leftMask = left.mask;
+  if (bad) { ss.setShowLeftover(true, left.mask); ss.sync(simPartZ); }
+  showSimReport({ gouges, clamps: sim.clamps, holder: sim.holder, leftover: left });
 }
+const simPartZ = k => intendedCell(k) ? -Infinity : sim.partZ[k];
 function stopSim() {
   if (!sim) return;
   cancelAnimationFrame(sim.raf);
@@ -1243,6 +1351,12 @@ $('#simClose').onclick = stopSim;
 $('#simResume').onclick = () => { if (sim) { sim.playing = false; $('#simPlay').innerHTML = icon('simulate'); resumeFromSim(); } };
 $('#simStock').onchange = e => { if (sim) viewer.setSimMesh(e.target.checked ? sim.ss.group : null); };
 $('#simPaths').onchange = e => { state.view.paths = e.target.checked; viewer.setAllToolpathsVisible(e.target.checked); };
+{ // "Leftover" checkbox: tint material still above the part amber
+  const lab = document.createElement('label'); lab.className = 'chk'; lab.title = 'Tint material still left on the part amber';
+  lab.innerHTML = '<input type="checkbox" id="simLeft" /> Leftover';
+  $('#simPaths').closest('label').after(lab);
+  $('#simLeft').onchange = e => { if (sim) { sim.ss.setShowLeftover(e.target.checked); sim.ss.sync(simPartZ); } };
+}
 
 // ------------------------------------------------------------------ modal helper
 function modal({ title, iconName = 'cube', body, foot = '', narrow = false }) {
@@ -1367,7 +1481,7 @@ function openMachineDialog() {
     </div><div>
       <div class="fields"><label>Machine name</label><input data-k="name" value="${esc(m.name)}" /></div>
       <h5>WORK ENVELOPE (MM)</h5>
-      <div class="fields">${fieldsHtml([['env.min.0', 'Min X', 'mm', m.envelope.min[0]], ['env.max.0', 'Max X', 'mm', m.envelope.max[0]], ['env.min.1', 'Min Y', 'mm', m.envelope.min[1]], ['env.max.1', 'Max Y', 'mm', m.envelope.max[1]], ['env.min.2', 'Min Z (lowest tool tip)', 'mm', m.envelope.min[2]], ['env.max.2', 'Max Z', 'mm', m.envelope.max[2]], ['tableZ', 'Table / spoilboard Z', 'mm', m.tableZ], ['place.0', 'Stock position X from min', 'mm', m.placement[0]], ['place.1', 'Stock position Y from min', 'mm', m.placement[1]]])}</div>
+      <div class="fields">${fieldsHtml([['env.min.0', 'Min X', 'mm', m.envelope.min[0]], ['env.max.0', 'Max X', 'mm', m.envelope.max[0]], ['env.min.1', 'Min Y', 'mm', m.envelope.min[1]], ['env.max.1', 'Max Y', 'mm', m.envelope.max[1]], ['env.min.2', 'Min Z (lowest tool tip)', 'mm', m.envelope.min[2]], ['env.max.2', 'Max Z', 'mm', m.envelope.max[2]], ['tableZ', 'Table / spoilboard Z', 'mm', m.tableZ]])}</div><p class="muted-p" style="margin:6px 0 0">Move the part on the bed in Setup → Position on machine.</p>
       <h5>CUTTING LIMITS — TOOLPATHS NEVER EXCEED THESE</h5>
       <div class="fields">${fieldsHtml([['maxFeedXY', 'Max feed XY', 'mm/min', l.maxFeedXY], ['maxFeedZ', 'Max feed Z', 'mm/min', l.maxFeedZ], ['rapid', 'Rapid rate', 'mm/min', l.rapid], ['minRPM', 'Min spindle', 'rpm', l.minRPM], ['maxRPM', 'Max spindle', 'rpm', l.maxRPM], ['maxDOC', 'Max depth of cut', 'mm', l.maxDOC], ['maxDOCxD', 'Max depth of cut', '×D', l.maxDOCxD], ['maxWOC', 'Max width of cut', 'mm', l.maxWOC], ['maxSlotDepth', 'Max full-width slot depth', 'mm', l.maxSlotDepth], ['maxSlotDepthxD', 'Max slot depth', '×D', l.maxSlotDepthxD], ['maxToolDiameter', 'Max tool diameter', 'mm', l.maxToolDiameter]])}
         <label>Controller</label><select data-k="controller">${Object.entries(POSTS).map(([k, p]) => `<option value="${k}" ${k === l.controller ? 'selected' : ''}>${p.name}</option>`).join('')}</select></div>
@@ -1448,7 +1562,6 @@ function openMachineDialog() {
       if (k === 'name') m.name = v;
       else if (k === 'controller') { l.controller = v; state.post.post = v; }
       else if (k.startsWith('env.')) { const [, mm, a] = k.split('.'); m.envelope[mm][+a] = Number(v); }
-      else if (k.startsWith('place.')) m.placement[+k.split('.')[1]] = Number(v);
       else if (k === 'tableZ') m.tableZ = Number(v);
       else l[k] = num(v) ?? l[k];
     });
@@ -1476,7 +1589,7 @@ function openMachineDialog() {
       if (j.travel) {
         const o = machineRaw ? m.envelope.min : [0, 0, 0];
         m.envelope = { min: [...o], max: [o[0] + +j.travel.x, o[1] + +j.travel.y, o[2] + +j.travel.z] };
-        if (!machineRaw) { m.tableZ = 0; m.placement = [10, 10]; }
+        if (!machineRaw) m.tableZ = 0;
       }
       applyLimits(j);
       m.ai = { provider: aiName(), name: j.machineName, machineType: j.machineType, confidence: j.confidence, travel: j.travel, toolChange: j.toolChange, notes: j.notes };
@@ -3133,15 +3246,40 @@ function showSimReport(rep) {
   for (const [opId, g] of rep.gouges) items.push({ op: opById(opId), kind: 'bad', text: `Cuts into the part in ${g.cells} spot(s), up to ${g.depth.toFixed(2)} mm deep, near X${g.x.toFixed(1)} Y${g.y.toFixed(1)}.`, fix: `The simulation shows this operation cutting up to ${g.depth.toFixed(2)} mm into the finished part near X${g.x.toFixed(1)} Y${g.y.toFixed(1)}. Change it so it leaves the part intact.`, t: g.t });
   for (const c of rep.clamps) items.push({ op: opById(c.opId), kind: 'bad', text: `Tool hits “${c.name}” at ${fmtTime(c.t)} (X${c.x.toFixed(1)} Y${c.y.toFixed(1)} Z${c.z.toFixed(1)}).`, fix: `The tool collides with the clamp/keep-out zone "${c.name}" at X${c.x.toFixed(1)} Y${c.y.toFixed(1)}. Change the operation so it stays clear.`, t: c.t });
   for (const h of rep.holder) items.push({ op: opById(h.opId), kind: 'warn', text: `Material is deeper than the cutting length (${h.depth.toFixed(1)} mm vs ${h.flute} mm flutes) at ${fmtTime(h.t)} — the shank or holder would rub. Use a longer bit or cut less deep.`, fix: `The bit's flutes (${h.flute} mm) are shorter than the material depth (${h.depth.toFixed(1)} mm) at ${fmtTime(h.t)}; the shank/holder would rub. Pick a longer tool or reduce the depth.`, t: h.t });
+  const L = rep.leftover;
+  if (L && (L.walls.maxMm > 0.05 || L.floors.maxMm > 0.05)) {
+    const parts = [];
+    if (L.walls.maxMm > 0.05) parts.push(`${L.walls.maxMm.toFixed(2)} mm of material is still left on the walls`);
+    if (L.floors.maxMm > 0.05) parts.push(`${L.floors.maxMm.toFixed(2)} mm is still left on the floors`);
+    items.push({ op: null, kind: 'warn', title: 'Material left on the part', finish: { walls: L.walls.maxMm > 0.05, floors: L.floors.maxMm > 0.05 }, text: `${parts.join(' and ')} (amber) — add a finishing pass.` });
+  }
   const gc = clearanceIssue();
   if (gc) items.push({ op: null, kind: 'warn', text: `Part is too tall to fit under the gantry by ${gc.overBy.toFixed(1)} mm — the beam would hit the top of the stock or clamps.` });
   if (!items.length) { toast('Simulation complete — no problems found', 'ok'); return; }
   const dlg = modal({
     title: `Simulation found ${items.length} problem${items.length > 1 ? 's' : ''}`, iconName: 'warn', narrow: true,
-    body: items.map((it, i) => `<div class="plan-op"><div style="flex:1"><b class="${it.kind === 'bad' ? 'bad-txt' : 'warn-txt'}">${esc(it.op?.name || 'Operation')}</b><small>${esc(it.text)}</small></div><div style="display:flex;flex-direction:column;gap:4px"><button data-show="${i}">Show</button>${it.op ? `<button class="primary" data-fix="${i}">${icon('ai', 13)}Ask AI to fix</button>` : ''}</div></div>`).join('') + '<p class="muted-p">Red spots on the simulated stock mark where it cut too deep. Small marks along sharp edges can be grid noise.</p>',
+    body: items.map((it, i) => `<div class="plan-op"><div style="flex:1"><b class="${it.kind === 'bad' ? 'bad-txt' : 'warn-txt'}">${esc(it.title || it.op?.name || 'Operation')}</b><small>${esc(it.text)}</small></div><div style="display:flex;flex-direction:column;gap:4px"><button data-show="${i}">Show</button>${it.op ? `<button class="primary" data-fix="${i}">${icon('ai', 13)}Ask AI to fix</button>` : ''}${it.finish ? `<button class="primary" data-finish="${i}">Add finishing passes</button>` : ''}</div></div>`).join('') + '<p class="muted-p">Red spots on the simulated stock mark where it cut too deep. Small marks along sharp edges can be grid noise.</p>',
   });
   dlg.querySelectorAll('[data-show]').forEach(b => b.onclick = () => { const it = items[+b.dataset.show]; closeModal(); if (sim && it.t != null) { sim.playing = false; sim.t = it.t; advanceSim(sim.t); } });
+  dlg.querySelectorAll('[data-finish]').forEach(b => b.onclick = async () => { const it = items[+b.dataset.finish]; closeModal(); stopSim(); await addFinishingPasses(it.finish); });
   dlg.querySelectorAll('[data-fix]').forEach(b => b.onclick = async () => { const it = items[+b.dataset.fix]; closeModal(); stopSim(); await aiFixIssue(it.op, it.fix); });
+}
+// Adds zero-stock-to-leave finishing passes: a waterline (Contour) for walls and a Flat pass for floors.
+async function addFinishingPasses({ walls = true, floors = true } = {}) {
+  if (!state.part) return;
+  const used = [...new Set(state.ops.map(o => toolById(o.toolId)).filter(Boolean))];
+  const flats = used.filter(t => t.type === 'flat').sort((a, b) => a.diameter - b.diameter);
+  const tool = flats[0] || [...used].sort((a, b) => a.diameter - b.diameter)[0];
+  const hasZero = type => state.ops.some(o => o.type === type && Number(o.params.radialLeave || 0) <= 0.001 && Number(o.params.axialLeave || 0) <= 0.001);
+  const base = { toolId: tool?.id, params: { radialLeave: 0, axialLeave: 0 }, noSelect: true, noGenerate: true };
+  let added = 0;
+  if (walls && !hasZero('contour') && addOp('contour', { ...base, name: 'Wall finish (waterline)', reason: 'Removes the material the simulation found left on the walls' })) added++;
+  if (floors && !hasZero('flat') && addOp('flat', { ...base, name: 'Floor finish (flat)', reason: 'Removes the material the simulation found left on the floors' })) added++;
+  if (!added) return toast('Finishing passes with zero stock-to-leave are already in the job', 'warn');
+  if (state.settings.smartOrder !== false) { try { state.orderReasons = applySmartOrder(); } catch (e) { console.warn('smart order failed', e); } }
+  renderTree(); persist();
+  await generateAll();
+  toast('Added finishing passes — simulate again to check', 'ok');
 }
 async function aiFixIssue(op, problem) {
   const panel = new TaskPanel(`Datum CAM is fixing “${op.name}”`);

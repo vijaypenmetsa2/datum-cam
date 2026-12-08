@@ -78,7 +78,7 @@ for (const [name, file] of [['sample', '../samples/demo-part.stl'], ['demo', '..
   for (const extra of [['contour', 'flat'], ['ramp', 'flat'], ['contour2d', 'bull'], ['adaptive', 'flat'], ['adaptive', 'bull'], ['adaptive2d', 'flat']]) if (!cases.some(c => c[0] === extra[0] && c[1] === extra[1])) cases.push(extra);
   for (const [type, toolKey] of cases) {
     const tool = tools[toolKey];
-    const exact = (toolKey === 'flat' && ['contour2d', 'contour', 'ramp', 'adaptive', 'adaptive2d'].includes(type)) || (toolKey === 'bull' && ['contour2d', 'adaptive'].includes(type));
+    const exact = (toolKey === 'flat' && ['contour2d', 'contour', 'ramp', 'adaptive', 'adaptive2d', 'flat', 'horizontal'].includes(type)) || (toolKey === 'bull' && ['contour2d', 'adaptive'].includes(type));
     const { q, warn } = resolveParams(type, opDefaults(type), tool, machine);
     const margin = tool.diameter / 2 + 3;
     const H = buildHeightmap(T, { xmin: stock.xmin - margin, ymin: stock.ymin - margin, xmax: stock.xmax + margin, ymax: stock.ymax + margin }, 0.2);

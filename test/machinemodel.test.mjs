@@ -57,4 +57,39 @@ for (const type of ['gantry', 'moving-table']) {
   const p = machinePose(sp, e.max[0], e.max[1], e.min[2]);
   near(p.y[1], (type === 'gantry' ? 1 : -1) * 500, type + ' pose y');
 }
+
+// Z plate level with the X beam; spindle hangs from it and reaches the tool top
+function checkZPlate(sp, label) {
+  const rig = buildMachine(THREE, sp);
+  const e = envelopeOf(sp);
+  const find = (n) => { let o; rig.root.traverse((x) => { if (x.name === n) o = x; }); return o; };
+  applyPose(rig, e.min[0], e.min[1], e.max[2]); // home
+  rig.root.updateMatrixWorld(true);
+  const beam = new THREE.Box3().setFromObject(find('beam'));
+  const plate = new THREE.Box3().setFromObject(find('zplate'));
+  const sp3 = new THREE.Box3().setFromObject(find('spindle'));
+  const tool = new THREE.Box3().setFromObject(find('tool'));
+  assert.ok(plate.min.z < beam.max.z && plate.max.z > beam.min.z, `${label}: zplate overlaps beam Z`);
+  // plate top sits at the beam top, unless the spindle is above the beam at Z-up (tall Z): then it reaches up to hold it
+  const tallZ = sp3.min.z > beam.max.z;
+  if (!tallZ) assert.ok(Math.abs(plate.max.z - beam.max.z) < 25, `${label}: zplate top within 25 of beam top (${plate.max.z} vs ${beam.max.z})`);
+  near(sp3.min.z, tool.max.z, `${label}: spindle bottom == tool top`);
+  const plateLen = plate.max.z - plate.min.z;
+  const overlap = Math.min(sp3.max.z, plate.max.z) - Math.max(sp3.min.z, plate.min.z);
+  if (tallZ) assert.ok(overlap > 0.1 * (sp3.max.z - sp3.min.z), `${label}: tall Z: plate still holds the spindle (${overlap})`);
+  else assert.ok(overlap >= 0.25 * plateLen - 0.01, `${label}: spindle overlaps zplate by >=25% (${overlap} of ${plateLen})`);
+  console.log(`${label}: beam z ${beam.min.z.toFixed(1)}..${beam.max.z.toFixed(1)}, zplate z ${plate.min.z.toFixed(1)}..${plate.max.z.toFixed(1)}, spindle z ${sp3.min.z.toFixed(1)}..${sp3.max.z.toFixed(1)}`);
+  // tool tip still hits the 4 corners + home
+  let tool2; rig.zGroup.traverse((o) => { if (o.name === 'tool') tool2 = o; });
+  for (const t of [[e.min[0], e.min[1], e.max[2]], [e.max[0], e.max[1], e.min[2]], [e.max[0], e.min[1], e.min[2]], [e.min[0], e.max[1], e.min[2]]]) {
+    applyPose(rig, ...t);
+    rig.root.updateMatrixWorld(true);
+    const bb = new THREE.Box3().setFromObject(tool2);
+    const c = bb.getCenter(new THREE.Vector3());
+    near(c.x, t[0], label + ' tip x'); near(c.y, t[1], label + ' tip y'); near(bb.min.z, t[2], label + ' tip z');
+  }
+}
+checkZPlate(normalizeSpec(DEFAULT_SPEC), 'default');
+checkZPlate(normalizeSpec({}, { travel: { x: 600, y: 800, z: 150 }, clearance: 130 }), 'user 600/800/150 c130');
+checkZPlate(normalizeSpec({}, { travel: { x: 600, y: 800, z: 300 }, clearance: 100 }), 'large z 300 c100');
 console.log('machinemodel tests passed');
