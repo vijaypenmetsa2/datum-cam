@@ -79,6 +79,23 @@ The sun/moon button switches between light and dark appearance.
    The status bar checks the cycle time and whether the toolpaths fit the machine envelope.
 7. **Post.** GRBL, grblHAL/FluidNC, LinuxCNC, Mach3/4, UCCNC, Fanuc, Haas or Marlin, in mm or inch.
 
+## Pro features (v2.0)
+
+- **Multiple setups in one project:** each setup has its own stock, zero, clamps, operations and work offset (G54–G59).
+  - **Add flipped setup** turns the part over for side 2 and adds alignment pins.
+  - **Post → All setups** writes one file per setup, or a single file that pauses between setups.
+- **Operation templates:** save a set of operations and apply it to a new part. Part-specific picks are reset to automatic. Templates can be exported and imported.
+- **Pattern / mirror:** every operation has a Pattern tab for a grid, a circle or a mirror. Mirrored copies keep climb milling.
+- **G-code / Pause:** inserts a pause (M0), an optional stop (M1), a message or your own G-code between operations. Smart order keeps it in place.
+- **Tapping:** a Tap operation with a tap tool library.
+  - Controllers that support it get a `G84` cycle.
+  - grbl, grblHAL and Marlin get a floating-holder block instead.
+  - Note: most router spindles can't turn slowly enough to tap. Use Thread mill on a router.
+- **Tool holders:** each tool has a stickout and a holder size.
+  - The app warns when the holder would hit the part, stock or clamps, and offers a one-click **Set stickout**.
+- **Stock comparison:** after a simulation, **Compare** colours the stock by how much material is left or over-cut. It comes with a colour legend and an **Add finishing passes** button.
+- **Corner reliefs:** 2D Contour and 2D Pocket can add dogbone or T-bone cuts, so square parts fit into milled pockets.
+
 ## Shop-floor helpers
 
 - **Real stock thickness:** type the measured board thickness and every operation updates.

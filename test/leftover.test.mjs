@@ -21,6 +21,13 @@ assert.ok(Math.abs(r.floors.maxMm - 0.3) < 1e-4, 'floors ' + r.floors.maxMm);
 assert.equal(r.walls.cells, 2 * ny);
 assert.equal(r.floors.cells, ny);
 assert.equal(r.total, 3 * ny);
+assert.ok(r.excess instanceof Float32Array && r.excess.length === nx * ny);
+assert.ok(Math.abs(r.excess[5 * nx + 32] - 3) < 1e-4, 'wall skin excess ' + r.excess[5 * nx + 32]);
+assert.ok(Math.abs(r.excess[5 * nx + 31] - 2) < 1e-4);
+assert.equal(r.excess[5 * nx + 30], 0); // aliasing cell skipped
+assert.ok(Math.abs(r.excess[5 * nx + 50] - 0.3) < 1e-4, 'floor excess');
+assert.equal(r.excess[5 * nx + 10], 0);
+for (let k = 0; k < r.excess.length; k++) assert.ok(r.mask[k] ? r.excess[k] > 0 : r.excess[k] === 0);
 
 // a 1-cell sliver at the wall edge is aliasing: nothing reported
 const h1 = Float32Array.from(partZ); for (let j = 0; j < ny; j++) h1[j * nx + 30] = 10;

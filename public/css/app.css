@@ -393,3 +393,15 @@ button .spinner { width: 12px; height: 12px; }
 .upd-bar { height: 6px; background: var(--field); border-radius: 3px; overflow: hidden; margin-bottom: 12px; }
 .upd-bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .15s; }
 .upd-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* setups */
+.setup-btns { display: flex; gap: 6px; padding: 4px 10px 8px 22px; flex-wrap: wrap; }
+.setup-btns button { font-size: 12px; padding: 4px 8px; display: inline-flex; align-items: center; gap: 4px; }
+.node.inactive-setup .nm { opacity: .75; }
+.node.active-setup .nm[contenteditable=true], .node.inactive-setup .nm[contenteditable=true] { outline: 1px solid var(--accent, #4aa3ff); padding: 0 3px; }
+
+/* sim compare legend */
+.cmp-legend { position: absolute; left: 0; bottom: 46px; display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; background: var(--panel); border: 1px solid var(--line2); border-radius: var(--r-md); padding: 6px 10px; font-size: 12px; box-shadow: var(--shadow); }
+.cmp-legend.hidden { display: none; }
+.cmp-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.cmp-legend i { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }

@@ -12,7 +12,7 @@ const DIRS = [[1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1], [1, 1, Math.SQRT2], 
 export function leftoverReport({ h, partZ, nx, ny, res = 1, intended, tol = LEFTOVER_TOL, maxSkin = 2, edge = res, axialSlack = 0.5 }) {
   const n = nx * ny;
   const maxSteps = Math.max(2, Math.ceil(maxSkin / res));
-  const walls = { maxMm: 0, cells: 0 }, floors = { maxMm: 0, cells: 0 }, mask = new Uint8Array(n);
+  const walls = { maxMm: 0, cells: 0 }, floors = { maxMm: 0, cells: 0 }, mask = new Uint8Array(n), excess = new Float32Array(n);
   for (let k = 0; k < n; k++) {
     const z = partZ[k];
     if (!Number.isFinite(z)) continue;
@@ -33,12 +33,12 @@ export function leftoverReport({ h, partZ, nx, ny, res = 1, intended, tol = LEFT
     }
     if (dist < Infinity) {
       if (dist <= 1.5 * edge) continue; // edge aliasing of the grid, not real material
-      walls.cells++; mask[k] = 1;
+      walls.cells++; mask[k] = 1; excess[k] = dist;
       if (dist > walls.maxMm) walls.maxMm = dist;
     } else {
-      floors.cells++; mask[k] = 1;
+      floors.cells++; mask[k] = 1; excess[k] = d;
       if (d > floors.maxMm) floors.maxMm = d;
     }
   }
-  return { walls, floors, total: walls.cells + floors.cells, res, mask };
+  return { walls, floors, total: walls.cells + floors.cells, res, mask, excess };
 }

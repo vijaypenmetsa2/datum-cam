@@ -72,7 +72,7 @@ for (const [name, file] of [['sample', '../samples/demo-part.stl'], ['demo', '..
   const fine = buildHeightmap(T, { xmin: stock.xmin - 8, ymin: stock.ymin - 8, xmax: stock.xmax + 8, ymax: stock.ymax + 8 }, 0.1);
 
   // Ops that intentionally cut into the part model (edges/holes features) are excluded.
-  const skip = new Set(['drill', 'bore', 'circular', 'thread', 'chamfer2d', 'engrave', 'vcarve', 'slot', 'trace', 'project']);
+  const skip = new Set(['tap', 'manual', 'drill', 'bore', 'circular', 'thread', 'chamfer2d', 'engrave', 'vcarve', 'slot', 'trace', 'project']);
   // every op with its first listed tool, plus flat/bull runs of the ops that use exact mesh slicing + offset
   const cases = Object.keys(OPS).filter(t => !skip.has(t)).map(t => [t, OPS[t].tools.find(k => tools[k]) || 'flat']);
   for (const extra of [['contour', 'flat'], ['ramp', 'flat'], ['contour2d', 'bull'], ['adaptive', 'flat'], ['adaptive', 'bull'], ['adaptive2d', 'flat']]) if (!cases.some(c => c[0] === extra[0] && c[1] === extra[1])) cases.push(extra);

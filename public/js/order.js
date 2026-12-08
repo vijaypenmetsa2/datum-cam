@@ -18,7 +18,7 @@ function phaseOf(op, ctx) {
   if (ROUGH.has(t)) return p.restOnly ? 3 : 2;
   if (WALL.has(t)) return p.restOnly ? 3 : 4;
   if (t === 'flat') return 5;
-  if (t === 'thread') return 6.5;
+  if (t === 'thread' || t === 'tap') return 6.5;
   if (HOLES.has(t)) return 6;
   if (LAST.has(t)) return 7;
   return 4;
@@ -54,7 +54,12 @@ function stayers(seq) {
   return keep;
 }
 
-export function smartOrder(ops, ctx = {}) {
+export function smartOrder(allOps, ctx = {}) {
+  // G-code / Pause steps are pinned: each stays right after the operation that precedes it (or first, if it was first)
+  const isManual = o => o.type === 'manual';
+  const ops = allOps.filter(o => !isManual(o));
+  const pinned = new Map(); // anchor op id (or null = start) -> manual ops, in original order
+  { let anchor = null; for (const o of allOps) { if (isManual(o)) { if (!pinned.has(anchor)) pinned.set(anchor, []); pinned.get(anchor).push(o); } else anchor = o.id; } }
   const nm = o => o.name || o.type;
   const thin = Array.isArray(ctx.thinWalls) && ctx.thinWalls.length > 0;
   const origIdx = new Map(ops.map((o, i) => [o.id, i]));
@@ -111,7 +116,9 @@ export function smartOrder(ops, ctx = {}) {
   const before = toolChanges(ops), after = toolChanges(seq);
   if (after < before) reasons.push(`Grouped operations by tool: saves ${before - after} tool change${before - after > 1 ? 's' : ''}.`);
 
-  return { order: seq.map(o => o.id), reasons, levelOrder: [...thinFinishers], toolChangesBefore: before, toolChangesAfter: after };
+  const order = [...(pinned.get(null) || []).map(o => o.id)];
+  for (const o of seq) { order.push(o.id); for (const m of pinned.get(o.id) || []) order.push(m.id); }
+  return { order, reasons, levelOrder: [...thinFinishers], toolChangesBefore: before, toolChangesAfter: after };
 }
 
 // Thin-wall detection from one mid-height slice. `geo` = { sliceAbove, offsetRegion, scale } injected

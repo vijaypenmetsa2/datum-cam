@@ -5,6 +5,7 @@ import { buildHeightmap, cloneGrid, sample, NEG, toolProfile } from './field.js'
 import { runStrategy, resolveParams } from './strategies.js';
 import { link, orderPasses, orderLevels, orderGroups, packMoves } from './link.js';
 import { partSummary } from './features.js';
+import { holderGeom } from '../tools.js';
 
 let model = null;          // { tris: Float32Array, bounds }
 const hmCache = new Map(); // key -> heightmap
@@ -239,6 +240,155 @@ function linkTravel(passes) {
   return d;
 }
 
+// ---------------------------------------------------------------- pattern / mirror
+const pnum = v => (v === '' || v === null || v === undefined || Number.isNaN(Number(v))) ? null : Number(v);
+// Returns null (no pattern) or a list of { f, inv, mirror, id } copy transforms (the original is the identity).
+function patternSpec(p, stock) {
+  const type = p.patternType;
+  if (!type || type === 'none') return null;
+  const cxD = (stock.xmin + stock.xmax) / 2, cyD = (stock.ymin + stock.ymax) / 2;
+  const cx = pnum(p.patternCX) ?? cxD, cy = pnum(p.patternCY) ?? cyD;
+  const T = [];
+  if (type === 'grid') {
+    const nx = Math.max(1, Math.round(pnum(p.patternCountX) ?? 1)), ny = Math.max(1, Math.round(pnum(p.patternCountY) ?? 1));
+    const dx = pnum(p.patternDX) ?? 0, dy = pnum(p.patternDY) ?? 0;
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const ox = i * dx, oy = j * dy;
+      T.push({ f: (x, y) => [x + ox, y + oy], inv: (x, y) => [x - ox, y - oy], mirror: false, id: !ox && !oy });
+    }
+  } else if (type === 'circular') {
+    const n = Math.max(1, Math.round(pnum(p.patternCount) ?? 1));
+    const ang = pnum(p.patternAngle) ?? 360;
+    for (let i = 0; i < n; i++) {
+      const a = (Math.abs(ang - 360) < 1e-9 ? i * 360 / n : (n > 1 ? i * ang / (n - 1) : 0)) * Math.PI / 180;
+      const c = Math.cos(a), s = Math.sin(a);
+      T.push({ f: (x, y) => [cx + (x - cx) * c - (y - cy) * s, cy + (x - cx) * s + (y - cy) * c],
+        inv: (x, y) => [cx + (x - cx) * c + (y - cy) * s, cy - (x - cx) * s + (y - cy) * c], mirror: false, id: i === 0 });
+    }
+  } else if (type === 'mirror') {
+    const fx = String(p.mirrorAxis || 'X').toUpperCase() !== 'Y';
+    const m = fx ? (x, y) => [2 * cx - x, y] : (x, y) => [x, 2 * cy - y];
+    if (p.mirrorKeepOriginal !== false) T.push({ f: (x, y) => [x, y], inv: (x, y) => [x, y], mirror: false, id: true });
+    T.push({ f: m, inv: m, mirror: true, id: false });
+  } else return null;
+  return T;
+}
+
+// Max of every copy's transformed collision grid (and an optional fixed grid), on a grid covering all copies.
+function patternGrid(cl, T, fixed) {
+  const xs = [], ys = [];
+  for (const t of T) for (const [x, y] of [[cl.x0, cl.y0], [cl.x0 + (cl.nx - 1) * cl.res, cl.y0], [cl.x0, cl.y0 + (cl.ny - 1) * cl.res], [cl.x0 + (cl.nx - 1) * cl.res, cl.y0 + (cl.ny - 1) * cl.res]]) {
+    const q = t.f(x, y); xs.push(q[0]); ys.push(q[1]);
+  }
+  const x0 = Math.min(...xs), y0 = Math.min(...ys), w = Math.max(...xs) - x0, h = Math.max(...ys) - y0;
+  let res = cl.res;
+  while ((w / res + 1) * (h / res + 1) * T.length > 8e6) res *= 1.2;
+  const g = { nx: Math.ceil(w / res) + 1, ny: Math.ceil(h / res) + 1, x0, y0, res, data: null };
+  g.data = new Float32Array(g.nx * g.ny).fill(NEG);
+  const xe = cl.x0 + (cl.nx - 1) * cl.res, ye = cl.y0 + (cl.ny - 1) * cl.res;
+  for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++) {
+    const x = x0 + i * res, y = y0 + j * res;
+    let v = NEG;
+    for (const t of T) {
+      const [u, w2] = t.inv(x, y);
+      if (u < cl.x0 || w2 < cl.y0 || u > xe || w2 > ye) continue;
+      const s = sample(cl, u, w2); if (s > v) v = s;
+    }
+    if (fixed) { const s = sample(fixed, x, y); if (s > v) v = s; }
+    g.data[j * g.nx + i] = v;
+  }
+  return g;
+}
+
+function applyPattern(out, T, ctx) {
+  const { stock, warn, safeZ, fixed } = ctx;
+  let outside = false;
+  const chk = (x, y) => { if (x < stock.xmin - 0.01 || x > stock.xmax + 0.01 || y < stock.ymin - 0.01 || y > stock.ymax + 0.01) outside = true; };
+  let res;
+  if (out.moves) {
+    const moves = [], holes = [];
+    for (const t of T) {
+      if (moves.length && moves[moves.length - 1].z < safeZ - 1e-9) { const l = moves[moves.length - 1]; moves.push({ t: 0, x: l.px ?? l.x, y: l.py ?? l.y, z: safeZ }); }
+      for (const m of out.moves) {
+        const n = { ...m };
+        if (m.t !== 4) { [n.x, n.y] = t.f(m.x, m.y); if (!t.id && m.t !== 0) chk(n.x, n.y); }
+        if (m.px !== undefined) [n.px, n.py] = t.f(m.px, m.py);
+        moves.push(n);
+      }
+      for (const h of out.cycle?.holes || []) { const [x, y] = t.f(h.x, h.y); holes.push({ ...h, x, y }); }
+    }
+    res = { ...out, moves };
+    if (out.cycle) res.cycle = { ...out.cycle, holes };
+  } else {
+    const passes = [];
+    for (const t of T) for (const p of out.passes) {
+      if (!p.pts || p.pts.length < 2) continue;
+      if (t.id) { passes.push(p); continue; }
+      // a mirror flips left/right, reversing the travel flips it back: climb / material / openSide hints stay valid
+      let pts = p.pts.map(q => { const [x, y] = t.f(q[0], q[1]); chk(x, y); return [x, y, q[2]]; });
+      if (t.mirror) pts.reverse();
+      const n = { ...p, pts };
+      if (p.helix) { const [cx, cy] = t.f(p.helix.cx, p.helix.cy); n.helix = { ...p.helix, cx, cy }; }
+      passes.push(n);
+    }
+    res = { ...out, passes };
+    if (out.cl) res.cl = patternGrid(out.cl, T, fixed);
+  }
+  if (outside) warn.push('Pattern copies go outside the stock');
+  return res;
+}
+
+// ---------------------------------------------------------------- minimum stickout
+// Longest tool stickout the finished moves need so the holder face clears any material (part or remaining stock).
+function stickoutCheck(packed, tool, grids, warn) {
+  const geom = holderGeom(tool);
+  const gs = grids.filter(Boolean);
+  const n = packed.length / 4;
+  const Rh = geom.holderD / 2, Rs = geom.shankD / 2, step = 0.5;
+  const ringsH = [], ringsS = [];
+  const mk = (R, arr, rad) => { arr.push([0, 0]); for (const f of rad) for (let k = 0; k < 12; k++) { const a = k / 12 * 2 * Math.PI; arr.push([R * f * Math.cos(a), R * f * Math.sin(a)]); } };
+  mk(Rh, ringsH, [0.35, 0.7, 1]); mk(Rs, ringsS, [0.5, 1]);
+  const matMax = (x, y, ring) => {
+    let m = NEG;
+    for (const g of gs) for (const [dx, dy] of ring) {
+      const i = Math.round((x + dx - g.x0) / g.res), j = Math.round((y + dy - g.y0) / g.res);
+      if (i < 0 || j < 0 || i >= g.nx || j >= g.ny) continue;
+      const v = g.data[j * g.nx + i]; if (v > m) m = v;
+    }
+    return m;
+  };
+  let needed = 0, fluteNeeded = 0;
+  const checkShank = geom.shankD > tool.diameter + 0.01;
+  const seen = new Map();
+  const test = (x, y, z) => {
+    const key = Math.round(x / step) * 100003 + Math.round(y / step);
+    const prev = seen.get(key);
+    if (prev !== undefined && z >= prev - 0.01) return;
+    seen.set(key, z);
+    const h = matMax(x, y, ringsH);
+    if (h > NEG) needed = Math.max(needed, h - z + 1);
+    if (checkShank) { const hs = matMax(x, y, ringsS); if (hs > NEG) fluteNeeded = Math.max(fluteNeeded, hs - z); }
+  };
+  if (gs.length) {
+    const stride = n > 200000 ? Math.ceil(n / 200000) : 1;
+    let px = null, py, pz;
+    for (let i = 0; i < n; i++) {
+      const t = packed[i * 4];
+      if (t === 4) continue;
+      const x = packed[i * 4 + 1], y = packed[i * 4 + 2], z = packed[i * 4 + 3];
+      if (px !== null && t !== 0 && (stride === 1 || i % stride === 0)) {
+        const L = Math.hypot(x - px, y - py, z - pz), m = Math.max(1, Math.ceil(L / step));
+        for (let s = 0; s <= m; s++) { const u = s / m; test(px + (x - px) * u, py + (y - py) * u, pz + (z - pz) * u); }
+      }
+      px = x; py = y; pz = z;
+    }
+  }
+  needed = Math.round(needed * 100) / 100;
+  if (needed > geom.stickout + 0.01) warn.push(`Holder would hit the part or stock — needs at least ${needed.toFixed(1)} mm stickout (tool has ${geom.stickout.toFixed(1)} mm)`);
+  if (checkShank && fluteNeeded > geom.fluteLength + 0.01) warn.push(`Tool shank would rub the part above the flutes — needs at least ${fluteNeeded.toFixed(1)} mm flute length (tool has ${geom.fluteLength.toFixed(1)} mm)`);
+  return needed;
+}
+
 function generate(msg) {
   if (!model) throw new Error('No part loaded');
   const t0 = performance.now();
@@ -253,7 +403,9 @@ function generate(msg) {
   const useRemain = msg.useRemain && remain;
   const ctx = { H, Hfix: fixtures?.length ? Hfix : null, tool, q, stock, part: model.bounds, tris: model.tris, warn, holes: null, fixtures: fixtures || [], remain: useRemain ? remain.grid : null };
   if (q.restOnly && !useRemain) warn.push('Rest machining needs the operations before this one — generate all to apply it');
-  const out = runStrategy(op.type, ctx);
+  let out = runStrategy(op.type, ctx);
+  const pat = patternSpec(op.params || {}, stock);
+  if (pat) out = applyPattern(out, pat, { stock, warn, safeZ: topRef + q.clearance, fixed: fixtures?.length ? Hfix : null });
   let moves, travelSaved = 0;
   if (out.moves) moves = out.moves;
   else {
@@ -287,8 +439,9 @@ function generate(msg) {
   // drilling-type cycles must also clear clamps
   if (out.moves && fixtures?.length) for (const m of moves) if (m.t === 0 && m.z >= stock.zmax + q.retract - 1e-6) m.z = Math.max(m.z, topRef + q.retract);
   const packed = packMoves(moves);
+  const stickoutNeeded = stickoutCheck(packed, tool, [H, useRemain ? remain.grid : null], warn);
   return {
-    moves: packed, warnings: warn, travelSaved,
+    moves: packed, warnings: warn, travelSaved, stickoutNeeded, ...(out.cycle ? { cycle: out.cycle } : {}),
     resolved: { stepover: q.stepover, stepdown: q.stepdown, resolution: res, clearanceZ: topRef + q.clearance, retractZ: topRef + q.retract },
     ms: Math.round(performance.now() - t0),
   };

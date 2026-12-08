@@ -75,9 +75,9 @@ JSON format:
 The work envelope must lie inside the model bounding box and sit on/above the table. Be conservative with limits for hobby machines.`;
 }
 
-export function planPrompt({ summary, material, machine, tools, quality, notes, stock, deburr }) {
+export function planPrompt({ summary, material, machine, tools, quality, notes, stock, deburr, setup }) {
   return `You are an expert CNC machinist and CAM programmer. Plan a complete 3-axis machining strategy for this part.
-Attached: rendered views of the part (grey) inside the stock (orange box). +X red, +Y green, +Z up. Units mm. WCS coordinates below are the internal frame: part bounding box starts at (0,0,0); stock box = ${JSON.stringify(stock)}.
+Attached: rendered views of the part (grey) inside the stock (orange box). +X red, +Y green, +Z up. Units mm. WCS coordinates below are the internal frame: part bounding box starts at (0,0,0); stock box = ${JSON.stringify(stock)}.${setup ? ` This is setup "${setup.name}" (work offset ${setup.workOffset}${setup.flipped ? ', part flipped for the second side' : ''}); plan only the operations for this setup.` : ''}
 
 AUTOMATIC FEATURE ANALYSIS (from the mesh):
 ${JSON.stringify(summary)}

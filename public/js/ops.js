@@ -32,6 +32,22 @@ const holeSel = [
   { key: 'path', label: 'Picked hole centres', tab: G, type: 'points', def: [] },
 ];
 const spring = (def = 1) => ({ key: 'springPasses', label: 'Spring passes', tab: P, def, help: 'Repeat the final pass to remove material left by tool flex — keeps sizes accurate' });
+// Pattern: repeat the whole operation (grid / around a circle / mirrored). The copying itself is done by the worker.
+const PT = 'Pattern';
+const pattern = [
+  { key: 'patternType', label: 'Repeat as pattern', tab: PT, type: 'select', options: ['none', 'grid', 'circular', 'mirror'], def: 'none', help: 'none = cut once. grid = rows and columns. circular = copies around a centre. mirror = flipped copy.' },
+  { key: 'patternCountX', label: 'Grid copies in X', tab: PT, def: 2 },
+  { key: 'patternCountY', label: 'Grid copies in Y', tab: PT, def: 1 },
+  { key: 'patternDX', label: 'Grid spacing X', unit: 'mm', tab: PT, def: 50 },
+  { key: 'patternDY', label: 'Grid spacing Y', unit: 'mm', tab: PT, def: 50 },
+  { key: 'patternCount', label: 'Circular copies', tab: PT, def: 4, help: 'Total number of copies, including the original' },
+  { key: 'patternAngle', label: 'Circular total angle', unit: '°', tab: PT, def: 360, help: '360 = copies spread evenly all the way round' },
+  { key: 'patternCX', label: 'Centre X', unit: 'mm', tab: PT, def: null, help: 'Circle centre / mirror line position. Blank = stock centre' },
+  { key: 'patternCY', label: 'Centre Y', unit: 'mm', tab: PT, def: null, help: 'Circle centre / mirror line position. Blank = stock centre' },
+  { key: 'mirrorAxis', label: 'Mirror', tab: PT, type: 'select', options: ['X', 'Y'], def: 'X', help: 'X = flip left-right: X coordinates are mirrored about the line X = Centre X. Y = flip front-back about the line Y = Centre Y' },
+  { key: 'mirrorKeepOriginal', label: 'Keep the original too', tab: PT, type: 'bool', def: true },
+];
+const cornerRelief = { key: 'cornerRelief', label: 'Corner relief', tab: G, type: 'select', options: ['none', 'dogbone', 't-bone'], def: 'none', help: 'Cuts a little extra into inside corners so square parts can fit in. Dogbone dips diagonally into the corner; T-bone runs along one wall.' };
 const slopeRange = [
   { key: 'minSlope', label: 'Min contact angle', unit: '°', tab: G, def: 0 },
   { key: 'maxSlope', label: 'Max contact angle', unit: '°', tab: G, def: 90 },
@@ -44,11 +60,11 @@ export const OPS = {
   adaptive2d: { name: '2D Adaptive', group: '2D', icon: 'adaptive', desc: 'Constant-engagement clearing to a single floor', tools: ['flat', 'bull'],
     params: [...heights, stepover('auto'), stepdown('auto'), stepUps, ...leaves, dir, { key: 'flatDetect', label: 'Flat area detection', tab: P, type: 'bool', def: true }, rest, res, ...ramp] },
   pocket2d: { name: '2D Pocket', group: '2D', icon: 'pocket', desc: 'Clear enclosed pockets', tools: ['flat', 'bull'],
-    params: [...heights, stepover('auto'), stepdown('auto'), ...leaves, dir, { key: 'finishPass', label: 'Finishing wall pass', tab: P, type: 'bool', def: true }, spring(1), rest, res, ...ramp] },
+    params: [...heights, stepover('auto'), stepdown('auto'), ...leaves, dir, { key: 'finishPass', label: 'Finishing wall pass', tab: P, type: 'bool', def: true }, cornerRelief, spring(1), rest, res, ...ramp] },
   contour2d: { name: '2D Contour', group: '2D', icon: 'contour2d', desc: 'Profile around part edges (cut-out)', tools: ['flat', 'bull', 'ball'],
     params: [...heights, stepdown('auto'), { key: 'side', label: 'Edges', tab: G, type: 'select', options: ['outer only', 'all edges'], def: 'outer only' },
       { key: 'walls', label: 'Walls', tab: G, type: 'select', options: ['Outer profile only', 'Every level (stepped parts)'], def: 'Outer profile only', help: 'Every level also profiles each step of a stepped part down to its own floor' },
-      { key: 'finishPasses', label: 'Finishing passes', tab: P, def: 1 }, spring(1), stepover('auto'), ...leaves, dir,
+      { key: 'finishPasses', label: 'Finishing passes', tab: P, def: 1 }, cornerRelief, spring(1), stepover('auto'), ...leaves, dir,
       { key: 'tabs', label: 'Holding tabs', tab: G, type: 'bool', def: false }, { key: 'tabCount', label: 'Tab count', tab: G, def: 4 },
       { key: 'tabWidth', label: 'Tab width', unit: 'mm', tab: G, def: 6 }, { key: 'tabHeight', label: 'Tab height', unit: 'mm', tab: G, def: 2 },
       { key: 'tabMode', label: 'Tab placement', tab: G, type: 'select', options: ['auto (avoids clamps)', 'picked'], def: 'auto (avoids clamps)' },
@@ -82,6 +98,14 @@ export const OPS = {
       { key: 'peck', label: 'Peck depth', unit: 'mm', tab: G, def: 'auto' }, { key: 'dwell', label: 'Dwell', unit: 's', tab: G, def: 0.3 },
       { key: 'tipThrough', label: 'Drill tip through bottom', tab: G, type: 'bool', def: true }, { key: 'breakthrough', label: 'Break-through depth', unit: 'mm', tab: G, def: 0.5 },
       { key: 'spotOnly', label: 'Spot only (depth)', unit: 'mm', tab: G, def: 0, help: '>0 = only spot this deep' }] },
+  tap: { name: 'Tap', group: 'Drilling', icon: 'drill', desc: 'Tap threads in pre-drilled holes (floating or rigid tapping)', tools: ['tap'],
+    params: [...heights, ...holeSel, { key: 'threadDepth', label: 'Thread depth', unit: 'mm', tab: G, def: 0, help: '0 = full hole depth (from the top height down to the bottom height)' },
+      { key: 'tapMode', label: 'Tapping mode', tab: G, type: 'select', options: ['Floating holder', 'Rigid'], def: 'Floating holder', help: 'Floating = tension/compression tap holder. Rigid = machine with synchronized spindle (not grbl)' },
+      { key: 'dwell', label: 'Dwell at bottom', unit: 's', tab: G, def: 0.3, help: 'Pause before the tap reverses out' }] },
+  // ---------------- Program ----------------
+  manual: { name: 'G-code / Pause', group: 'Program', icon: 'drill', desc: 'Insert a pause, message or your own G-code between operations', tools: [],
+    params: [{ key: 'manualKind', label: 'Kind', tab: 'Program', type: 'select', options: ['pause', 'optional stop', 'message', 'custom code'], def: 'pause' },
+      { key: 'manualText', label: 'Message / code', tab: 'Program', type: 'text', def: '' }] },
   // ---------------- 3D ----------------
   adaptive: { name: 'Adaptive Clearing', group: '3D', icon: 'adaptive3d', desc: 'Constant-engagement 3D roughing', tools: ['flat', 'bull'],
     params: [...heights, stepover('auto'), stepdown('auto'), stepUps, { key: 'radialLeave', label: 'Radial stock to leave', unit: 'mm', tab: P, def: 0.2 }, { key: 'axialLeave', label: 'Axial stock to leave', unit: 'mm', tab: P, def: 0.3 },
@@ -116,7 +140,10 @@ export const OPS = {
     params: [...heights, points, { key: 'depth', label: 'Depth below surface', unit: 'mm', tab: G, def: 0.3 }, tol, res, ...ramp] },
 };
 
-export const GROUPS = ['2D', 'Drilling', '3D'];
+// every machining operation can be repeated as a pattern (the Program ops cut nothing)
+for (const [t, o] of Object.entries(OPS)) if (t !== 'manual') o.params.push(...pattern);
+
+export const GROUPS = ['2D', 'Drilling', '3D', 'Program'];
 
 export function opDefaults(type) {
   const o = {};
@@ -126,6 +153,8 @@ export function opDefaults(type) {
 
 // Plain-English explanations shown in the inspector ("What is this?").
 export const HELP = {
+  tap: 'Cuts an internal screw thread in a hole you drilled first (use the tap drill size from a chart, e.g. 5 mm for M6). Floating holder: the tap goes down at exactly one thread pitch per turn and a spring-loaded holder absorbs small errors — works on any machine. Rigid: the machine keeps the spindle and Z in lock-step. NOTE: grbl and grblHAL cannot do synchronized (rigid) tapping — use a floating / tension-compression tap holder, or a Thread mill instead. Go slow and use cutting oil in steel.',
+  manual: 'Adds a stop, a message or your own G-code at this point in the program — for example to flip the part, change a clamp or run a probe routine. It cuts nothing.',
   face: 'Skims the top of your stock flat so everything after it starts from a clean, known height. Use a big flat bit and a shallow cut.',
   adaptive2d: 'Modern roughing for 2D shapes: the bit takes a thin, constant bite but cuts deep. Gentle on the machine and bits, fast overall. Best first step for most pockets.',
   pocket2d: 'Clears closed pockets by stepping out from the middle in rings. Simple and predictable; adaptive is usually gentler for deep pockets.',

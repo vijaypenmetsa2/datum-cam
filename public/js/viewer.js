@@ -8,6 +8,7 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
 import { toolProfile } from './cam/field.js';
+import { holderGeom } from './tools.js';
 import { applyPose, envelopeOf } from './machinemodel.js';
 
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
@@ -372,18 +373,22 @@ export class Viewer {
     this.toolObj.clear();
     if (!tool) return;
     const R = tool.diameter / 2, prof = toolProfile(tool);
-    const flute = tool.fluteLength || Math.max(tool.diameter * 3, 10);
+    const hg = holderGeom(tool);
+    const flute = hg.fluteLength;
     const pts = [];
     const n = 24;
     for (let i = 0; i <= n; i++) { const r = R * i / n; pts.push(new THREE.Vector2(r, Math.min(prof(r), flute))); }
     pts.push(new THREE.Vector2(R, flute), new THREE.Vector2(0, flute));
     const cut = new THREE.Mesh(new THREE.LatheGeometry(pts, 40), new THREE.MeshStandardMaterial({ color: 0xffc04d, metalness: 0.7, roughness: 0.3, side: THREE.DoubleSide }));
     cut.rotation.x = Math.PI / 2;
-    const shankR = Math.max(R, (tool.shankDiameter || tool.diameter) / 2);
-    const shank = new THREE.Mesh(new THREE.CylinderGeometry(shankR, shankR, 25, 32), new THREE.MeshStandardMaterial({ color: 0xc9ced6, metalness: 0.8, roughness: 0.25 }));
-    shank.rotation.x = Math.PI / 2; shank.position.z = flute + 12.5;
-    const holder = new THREE.Mesh(new THREE.CylinderGeometry(shankR + 6, shankR + 4, 30, 40), new THREE.MeshStandardMaterial({ color: 0x5a636e, metalness: 0.6, roughness: 0.4 }));
-    holder.rotation.x = Math.PI / 2; holder.position.z = flute + 25 + 15;
+    const shankR = hg.shankD / 2, holderR = hg.holderD / 2;
+    const shank = new THREE.Mesh(new THREE.CylinderGeometry(shankR, shankR, hg.shankLength, 32), new THREE.MeshStandardMaterial({ color: 0xc9ced6, metalness: 0.8, roughness: 0.25 }));
+    shank.rotation.x = Math.PI / 2; shank.position.z = flute + hg.shankLength / 2;
+    // collet-nut-like holder: 3 mm chamfer at the bottom, then straight body (lathe about Z after rotation)
+    const ch = Math.min(3, hg.holderL / 2, Math.max(0, holderR - shankR) || 3);
+    const hp = [new THREE.Vector2(0, 0), new THREE.Vector2(Math.max(shankR, holderR - ch), 0), new THREE.Vector2(holderR, ch), new THREE.Vector2(holderR, hg.holderL), new THREE.Vector2(0, hg.holderL)];
+    const holder = new THREE.Mesh(new THREE.LatheGeometry(hp, 40), new THREE.MeshStandardMaterial({ color: 0x4a525c, metalness: 0.75, roughness: 0.35, side: THREE.DoubleSide }));
+    holder.rotation.x = Math.PI / 2; holder.position.z = hg.stickout;
     this.toolObj.add(cut, shank, holder);
   }
   moveTool(x, y, z) { this.toolObj.position.set(x, y, z); this.toolObj.visible = true; }

@@ -26,6 +26,53 @@ const exactLoops = (ctx, z, d, outerOnly) => {
   });
 };
 
+// Corner relief (dogbone / T-bone) on a tool-centre loop in Clipper orientation (material on the left).
+// The loop of a rounded offset only has sharp single-vertex right turns where the cut has an inside corner the
+// tool cannot reach (convex sides are small-step arcs). At each such vertex the tool goes out and back:
+// dogbone along the bisector towards the corner (R/cos(turn/2) - R), T-bone along the longer adjacent edge (R*tan(turn/2)).
+// The loop is restarted at the middle of its longest edge so every corner (also the first) gets its relief.
+export function cornerRelief(pts, mode, r) {
+  const n = pts.length;
+  if ((mode !== 'dogbone' && mode !== 't-bone') || n < 3 || !(r > 0)) return pts;
+  const sharp = [];
+  const info = [];
+  for (let i = 0; i < n; i++) {
+    const p = pts[(i + n - 1) % n], v = pts[i], q = pts[(i + 1) % n];
+    let ax = v[0] - p[0], ay = v[1] - p[1], bx = q[0] - v[0], by = q[1] - v[1];
+    const la = Math.hypot(ax, ay), lb = Math.hypot(bx, by);
+    if (la < 1e-9 || lb < 1e-9) continue;
+    ax /= la; ay /= la; bx /= lb; by /= lb;
+    const cross = ax * by - ay * bx, theta = Math.atan2(Math.abs(cross), ax * bx + ay * by);
+    if (cross < 0 && theta > Math.PI / 6 && theta < Math.PI * 0.89) { sharp.push(i); info[i] = { ax, ay, bx, by, la, lb, theta }; }
+  }
+  if (!sharp.length) return pts;
+  let j = 0, best = -1;
+  for (let i = 0; i < n; i++) { const L = Math.hypot(pts[(i + 1) % n][0] - pts[i][0], pts[(i + 1) % n][1] - pts[i][1]); if (L > best) { best = L; j = i; } }
+  const a0 = pts[j], b0 = pts[(j + 1) % n];
+  const out = [a0.length > 2 ? [(a0[0] + b0[0]) / 2, (a0[1] + b0[1]) / 2, (a0[2] + b0[2]) / 2] : [(a0[0] + b0[0]) / 2, (a0[1] + b0[1]) / 2]];
+  const isSharp = new Set(sharp);
+  for (let k = 1; k <= n; k++) {
+    const i = (j + k) % n, v = pts[i];
+    out.push(v);
+    if (!isSharp.has(i)) continue;
+    const m = info[i], half = m.theta / 2;
+    let ux, uy, t;
+    if (mode === 'dogbone') {
+      ux = m.ax - m.bx; uy = m.ay - m.by;
+      const l = Math.hypot(ux, uy); ux /= l; uy /= l;
+      t = r / Math.cos(half) - r;
+    } else {
+      // along the longer adjacent wall: forward on the incoming edge, or backwards along the outgoing one
+      if (m.la >= m.lb) { ux = m.ax; uy = m.ay; } else { ux = -m.bx; uy = -m.by; }
+      t = r * Math.tan(half);
+    }
+    const w = v.length > 2 ? [v[0] + ux * t, v[1] + uy * t, v[2]] : [v[0] + ux * t, v[1] + uy * t];
+    out.push(w, v);
+  }
+  // the loop is closed implicitly: last point is pts[j], first is the midpoint of j -> j+1
+  return out;
+}
+
 const SLOTTING = new Set(['contour2d', 'slot', 'trace', 'engrave', 'chamfer2d']);
 const FINISH3D = new Set(['steepShallow', 'parallel', 'contour', 'scallop', 'pencil', 'spiral', 'radial', 'morphedSpiral', 'project', 'ramp']);
 
@@ -570,6 +617,7 @@ function face(ctx) {
 
 function contour2d(ctx) {
   if (exactTool(ctx, true)) { try { return contour2dExact(ctx); } catch (e) { ctx.warn.push('Exact outline failed (' + e.message + '); used the grid method'); } }
+  if (ctx.q.cornerRelief === 'dogbone' || ctx.q.cornerRelief === 't-bone') ctx.warn.push('Corner relief needs the exact outline (flat tool and a loaded model) — skipped');
   return contour2dGrid(ctx);
 }
 
@@ -581,7 +629,7 @@ function contour2dExact(ctx) {
   const nFin = Math.max(1, Math.round(Number(q.finishPasses) || 1));
   const mkLoops = z => {
     const out = [];
-    for (let i = nFin - 1; i >= 0; i--) out.push(exactLoops(ctx, z, R + q.radialLeave + i * q.stepover, q.side === 'outer only').map(l => orientExact(l.pts, climb)));
+    for (let i = nFin - 1; i >= 0; i--) out.push(exactLoops(ctx, z, R + q.radialLeave + i * q.stepover, q.side === 'outer only').map(l => orientExact(i === 0 ? cornerRelief(l.pts, q.cornerRelief, R + q.radialLeave) : l.pts, climb)));
     return out;
   };
   if (/^(levels|every)/i.test(String(q.walls || '')) && ctx.H) return contour2dLevels(ctx, mkLoops, bottom, top, climb);
@@ -866,6 +914,34 @@ function chamfer2dExact(ctx, edgeZ) {
   return { passes, cl: null, stayDown: 0, ordered: 'nn' };
 }
 
+// pocket2d corner relief: after the grid clearing of every level, one exact wall loop (tool-centre offset R + radial leave)
+// around each enclosed pocket / island of that level, with dogbone or T-bone reliefs in its inside corners.
+function pocketReliefLoops(ctx, passes) {
+  const { tool, q } = ctx;
+  const R = tool.diameter / 2, climb = q.direction !== 'conventional';
+  const res = [];
+  const flush = (z, zTop, maxRing) => {
+    const loops = exactLoops(ctx, z + 1e-3, R + q.radialLeave, false);
+    const holes = loops.filter(l => l.hole);
+    const inside = (pt, poly) => { let c = false; for (let i = 0, k = poly.length - 1; i < poly.length; k = i++) { const a = poly[i], b = poly[k]; if ((a[1] > pt[1]) !== (b[1] > pt[1]) && pt[0] < (b[0] - a[0]) * (pt[1] - a[1]) / (b[1] - a[1]) + a[0]) c = !c; } return c; };
+    for (const l of loops) {
+      if (!l.hole && !holes.some(h => inside(l.pts[0], h.pts))) continue; // the part's own outer boundary is not a pocket wall
+      const pts = orientExact(cornerRelief(l.pts, q.cornerRelief, R + q.radialLeave), climb);
+      res.push({ pts: with3(pts, z), closed: true, entry: 'ramp', zTop, ring: maxRing + 1, wall: true, climb });
+    }
+  };
+  let curZ = null, zTop = null, maxRing = 0;
+  for (const p of passes) {
+    const z = p.pts[0][2];
+    if (curZ !== null && Math.abs(z - curZ) > 1e-6) { flush(curZ, zTop, maxRing); maxRing = 0; }
+    if (curZ === null || Math.abs(z - curZ) > 1e-6) { curZ = z; zTop = p.zTop; }
+    maxRing = Math.max(maxRing, p.ring ?? 0);
+    res.push(p);
+  }
+  if (curZ !== null) flush(curZ, zTop, maxRing);
+  return res;
+}
+
 // ---------------------------------------------------------------- holes
 function holeList(ctx) {
   const { H, q, part, stock, tool } = ctx;
@@ -926,6 +1002,33 @@ function drill(ctx) {
   }
   if (moves.length) M(RAPID, moves[moves.length - 1].px ?? moves[moves.length - 1].x, moves[moves.length - 1].py ?? moves[moves.length - 1].y, safeZ);
   return { moves };
+}
+
+function tap(ctx) {
+  const { tool, q, stock } = ctx;
+  const holes = orderHoles(holeList(ctx));
+  if (!holes.length) ctx.warn.push('No holes found for tapping');
+  const safeZ = stock.zmax + q.clearance, retractZ = stock.zmax + q.retract;
+  const dwell = q.dwell === '' || q.dwell == null || Number.isNaN(Number(q.dwell)) ? 0.3 : Math.max(0, Number(q.dwell));
+  const depth = Number(q.threadDepth) || 0;
+  const moves = [], cycleHoles = [];
+  const M = (t, x, y, z) => moves.push({ t, x, y, z });
+  let r0 = null;
+  for (const h of holes) {
+    const rPlane = Math.max(h.top, stock.zmax) + 2;
+    const zb = depth > 0 ? Math.max(h.bottom, h.top - depth) : h.bottom;
+    if (r0 === null) r0 = rPlane;
+    if (!moves.length) M(RAPID, h.x, h.y, safeZ);
+    M(RAPID, h.x, h.y, Math.max(retractZ, rPlane)); M(RAPID, h.x, h.y, rPlane);
+    M(CUT, h.x, h.y, zb);
+    moves.push({ t: 4, x: dwell, y: 0, z: zb, dwell: true, px: h.x, py: h.y });
+    M(CUT, h.x, h.y, rPlane);
+    M(RAPID, h.x, h.y, Math.max(retractZ, rPlane));
+    cycleHoles.push({ x: h.x, y: h.y, top: h.top, bottom: zb, r: rPlane });
+  }
+  if (moves.length) { const l = moves[moves.length - 1]; M(RAPID, l.px ?? l.x, l.py ?? l.y, safeZ); }
+  const cycle = { kind: 'tap', holes: cycleHoles, pitch: Number(tool.pitch) || 0, mode: /^rigid/i.test(String(q.tapMode || '')) ? 'rigid' : 'floating', dwell, retractZ: r0 ?? retractZ, safeZ };
+  return { moves, cycle };
 }
 
 function helixPts(cx, cy, r, z0, z1, pitch, ccw = true, a0 = 0) {
@@ -1511,6 +1614,10 @@ export function runStrategy(type, ctx) {
     case 'adaptive': return clearing(ctx, 'adaptive', false);
     case 'pocket2d': {
       const out = clearing(ctx, 'pocket', true);
+      if ((q.cornerRelief === 'dogbone' || q.cornerRelief === 't-bone') && out.passes.length) {
+        if (exactTool(ctx, true)) { try { out.passes = pocketReliefLoops(ctx, out.passes); } catch (e) { ctx.warn.push('Corner relief failed (' + e.message + ')'); } }
+        else ctx.warn.push('Corner relief needs a flat tool and a loaded model — skipped');
+      }
       if (q.springPasses && out.passes.length) {
         // the wall loops (outermost ring) of the lowest level get repeated in place
         const zb = Math.min(...out.passes.map(p => p.pts[0][2]));
@@ -1527,6 +1634,8 @@ export function runStrategy(type, ctx) {
     case 'engrave': return chamfer2d(ctx, true);
     case 'chamfer2d': return chamfer2d(ctx, false);
     case 'drill': return drill(ctx);
+    case 'tap': return tap(ctx);
+    case 'manual': return { moves: [] };
     case 'bore': return bore(ctx);
     case 'circular': return circular(ctx);
     case 'thread': return thread(ctx);

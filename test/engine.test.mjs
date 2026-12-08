@@ -27,7 +27,7 @@ const machine = { maxDOC: 6, maxWOC: 6, maxSlotDepth: 2, maxDOCxD: 1.5 };
 const tools = {
   flat: { type: 'flat', diameter: 6 }, ball: { type: 'ball', diameter: 6 }, bull: { type: 'bull', diameter: 6, cornerRadius: 1 },
   vbit: { type: 'vbit', diameter: 6, angle: 90 }, chamfer: { type: 'chamfer', diameter: 6, angle: 90 }, drill: { type: 'drill', diameter: 5, angle: 118 },
-  thread: { type: 'thread', diameter: 4 }, face: { type: 'flat', diameter: 20 }, spot: { type: 'spot', diameter: 6, angle: 90 },
+  thread: { type: 'thread', diameter: 4 }, face: { type: 'flat', diameter: 20 }, spot: { type: 'spot', diameter: 6, angle: 90 }, tap: { type: 'tap', diameter: 6, pitch: 1, flutes: 3 },
 };
 
 const H0 = buildHeightmap(T, { xmin: -10, ymin: -10, xmax: 70, ymax: 50 }, 0.2);
@@ -36,10 +36,11 @@ console.log('holes', JSON.stringify(sum.holes), 'flats', JSON.stringify(sum.flat
 
 let fail = 0;
 for (const type of Object.keys(OPS)) {
+  if (!OPS[type].tools.length) continue; // program-only ops (manual) cut nothing
   const t0 = Date.now();
   const tool = tools[OPS[type].tools[0]];
   const params = { ...opDefaults(type) };
-  if (OPS[type].params.some(p => p.key === 'path')) params.path = type === 'drill' || type === 'thread' || type === 'bore' || type === 'circular' ? [] : [[5, 5], [30, 10], [55, 5]];
+  if (OPS[type].params.some(p => p.key === 'path')) params.path = type === 'drill' || type === 'tap' || type === 'thread' || type === 'bore' || type === 'circular' ? [] : [[5, 5], [30, 10], [55, 5]];
   const { q, warn } = resolveParams(type, params, tool, machine);
   const margin = tool.diameter / 2 + 3;
   const res = 0.25;

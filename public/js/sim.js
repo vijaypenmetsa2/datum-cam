@@ -10,6 +10,13 @@ const CUT_TOP = lin(0.604, 0.639, 0.678);  // machined aluminium #9aa3ad
 const CUT_DEEP = lin(0.42, 0.45, 0.49);    // darker with depth
 const LEFT_LIN = lin(0.851, 0.643, 0.255); // leftover material #d9a441
 const LEFT_MIX = 0.6;
+const CMP_OVER = lin(0.878, 0.255, 0.227);   // #e0413a over-cut
+const CMP_OK = lin(0.247, 0.710, 0.420);     // #3fb56b on size
+const CMP_Y = lin(0.910, 0.824, 0.231);      // #e8d23b
+const CMP_O = lin(0.937, 0.561, 0.184);      // #ef8f2f
+const CMP_P = lin(0.608, 0.349, 0.816);      // #9b59d0
+const CMP_NEUTRAL = lin(0.541, 0.565, 0.600); // #8a9099
+export const COMPARE_LEGEND = [{ label: 'Over-cut', color: '#e0413a' }, { label: 'On size ±0.05', color: '#3fb56b' }, { label: '0.05–0.3 mm left', color: '#e8d23b' }, { label: '0.3–1 mm left', color: '#ef8f2f' }, { label: '> 1 mm left', color: '#9b59d0' }];
 
 export class StockSim {
   constructor(stock, maxCells = 2000000) {
@@ -127,6 +134,8 @@ export class StockSim {
   snapshot() { this.base = this.h.slice(); this.baseDeep = this.deep.slice(); this.baseDx = this.dx.slice(); this.baseDy = this.dy.slice(); this.baseWnx = this.wnx.slice(); this.baseWny = this.wny.slice(); this.markAllDirty(); }
   // mask (optional, from leftoverReport): exactly which cells to tint; without it, any cell > 0.05 above the part
   setShowLeftover(on, mask = this.leftMask) { this.showLeftover = !!on; this.leftMask = mask || null; this.markAllDirty(); }
+  // stock-comparison colouring (display only): excess = per-cell leftover mm from leftoverReport, else height above part
+  setCompare(on, excess = null) { this.compare = !!on; this.excess = excess || null; this.markAllDirty(); }
   reset() { if (this.base) { this.h.set(this.base); this.dx.set(this.baseDx); this.dy.set(this.baseDy); this.wnx.set(this.baseWnx); this.wny.set(this.baseWny); this.deep.set(this.baseDeep); } else { this.h.fill(this.stock.zmax); this.dx.fill(0); this.dy.fill(0); this.wnx.fill(0); this.wny.fill(0); this.deep.fill(0); } this.owner.fill(-1); this.markAllDirty(); this.sync(this.lastPartHeight); }
   heightAt(x, y) {
     const i = Math.round((x - this.stock.xmin) / this.rx), j = Math.round((y - this.stock.ymin) / this.ry);
@@ -248,7 +257,14 @@ export class StockSim {
         else { const u = Math.min(1, (top - hk) / span); r = CUT_TOP.r + (CUT_DEEP.r - CUT_TOP.r) * u; g = CUT_TOP.g + (CUT_DEEP.g - CUT_TOP.g) * u; b = CUT_TOP.b + (CUT_DEEP.b - CUT_TOP.b) * u; }
         if (partHeight) {
           const ph = partHeight(k);
-          if (ph - hk > 0.05) { r = GOUGE_LIN.r; g = GOUGE_LIN.g; b = GOUGE_LIN.b; } // gouge
+          if (this.compare) {
+            let cc;
+            if (ph > -Infinity) {
+              if (ph - hk > 0.05) cc = CMP_OVER;
+              else { const e = this.excess ? this.excess[k] : Math.max(0, hk - ph); cc = e <= 0.05 ? CMP_OK : e <= 0.3 ? CMP_Y : e <= 1 ? CMP_O : CMP_P; }
+            } else if (hk < top - 1e-4) cc = CMP_NEUTRAL;
+            if (cc) { r = cc.r; g = cc.g; b = cc.b; }
+          } else if (ph - hk > 0.05) { r = GOUGE_LIN.r; g = GOUGE_LIN.g; b = GOUGE_LIN.b; } // gouge
           else if (left && (lmask ? lmask[k] : ph > -Infinity && hk - ph > 0.05)) { r += (LEFT_LIN.r - r) * LEFT_MIX; g += (LEFT_LIN.g - g) * LEFT_MIX; b += (LEFT_LIN.b - b) * LEFT_MIX; } // material left
         }
         C[c4] = r; C[c4 + 1] = g; C[c4 + 2] = b; C[c4 + 3] = thru ? 0 : 1;

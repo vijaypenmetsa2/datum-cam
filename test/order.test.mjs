@@ -40,4 +40,12 @@ check(r.reasons.some(s => /thin wall/.test(s)) || r.order.join() === 'rough1,rou
 r = run([op('face', 'face', 'T1'), op('rough', 'adaptive', 'T1'), op('wall', 'contour', 'T1'), op('floor', 'flat', 'T1'), op('drill', 'drill', 'T2'), op('chamfer', 'chamfer2d', 'T2')]);
 check(r.reasons.length === 0 && r.order.join() === 'face,rough,wall,floor,drill,chamfer', 'already-good order is stable, no reasons');
 
+const man = id => ({ id, type: 'manual', toolId: null, params: {}, name: id });
+r = run([man('m0'), op('chamfer', 'chamfer2d', 'T3'), op('wall', 'contour2d', 'T2'), man('m1'), man('m2'), op('rough', 'adaptive2d', 'T1')]);
+check(r.order.join() === 'm0,rough,wall,m1,m2,chamfer', 'manual steps stay right after the op that preceded them (first stays first): ' + r.order.join());
+r = run([op('rough', 'adaptive2d', 'T1'), man('pause'), op('drill', 'drill', 'T2')]);
+check(r.order.join() === 'rough,pause,drill' && r.reasons.length === 0, 'manual between two ops in order is untouched');
+r = run([op('tp', 'tap', 'T2'), op('dr', 'drill', 'T2'), op('rough', 'adaptive', 'T1')]);
+check(idx(r, 'tp') > idx(r, 'dr'), 'tap after drilling');
+
 process.exit(fail ? 1 : 0);
