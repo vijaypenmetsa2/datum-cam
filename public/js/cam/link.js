@@ -298,6 +298,54 @@ function makeTracker(g, tool) {
 
 const SAME_XY = 0.05;
 
+// Tangent lead-in / lead-out quarter arcs for finishing wall passes. loop = open polyline [[x,y,z]..] that ends
+// where it starts (closed). Returns { inn, out } (arrays of [x,y,z]; inn[0] is the lead start, inn ends at the loop
+// start; out begins after the loop end) or null when unsure / not clear of material.
+function leadArcs(loop, D, cl, trk, pass, needIn, needOut) {
+  const n = loop.length;
+  if (n < 4) return null;
+  const rl = Math.min(0.5 * D, 2);
+  if (!(rl > 0.05)) return null;
+  const z = loop[0][2];
+  const dirAt = (a, b) => { const L = d2(a, b); return L > 1e-6 ? [(b[0] - a[0]) / L, (b[1] - a[1]) / L] : null; };
+  let tIn = null, tOut = null, tPrev = null, tEnd = null;
+  for (let k = 1; k < n && !tOut; k++) tOut = dirAt(loop[0], loop[k]);
+  for (let k = n - 2; k >= 0 && !tPrev; k--) tPrev = dirAt(loop[k], loop[n - 1]);
+  tIn = tOut; tEnd = tPrev;
+  if (!tOut || !tPrev) return null;
+  // a corner at the loop start: the arc would not be tangent to both neighbours
+  if (tOut[0] * tPrev[0] + tOut[1] * tPrev[1] < Math.cos(30 * Math.PI / 180)) return null;
+  const res = cl ? cl.res : 0.2, tol = 0.02;
+  const build = (P, t, s, forward) => {
+    const nx = -t[1] * s, ny = t[0] * s;                 // unit vector from the wall toward the open side
+    const cx = P[0] + nx * rl, cy = P[1] + ny * rl;
+    const a0 = Math.atan2(-ny, -nx);
+    const steps = 9, pts = [];
+    for (let k = 0; k <= steps; k++) {
+      const u = k / steps;
+      const a = forward ? a0 + s * (Math.PI / 2) * u : a0 - s * (Math.PI / 2) * (1 - u);
+      pts.push([cx + rl * Math.cos(a), cy + rl * Math.sin(a), z]);
+    }
+    // clear check: cl <= z + tol, ignoring the part of the arc hugging the wall (the surface jumps there)
+    for (const q of pts) {
+      const dw = Math.abs((q[0] - P[0]) * nx + (q[1] - P[1]) * ny);        // distance from the wall tangent
+      if (dw < 1.25 * res) continue;
+      if (cl && sample(cl, q[0], q[1]) > z + tol) return null;
+      if (trk && trk.top(q[0], q[1]) > z + 0.3) return null;
+    }
+    return pts;
+  };
+  const sides = pass.openSide === 'left' ? [1] : pass.openSide === 'right' ? [-1]
+    : pass.material === 'right' || pass.climb === true ? [1] : pass.material === 'left' || pass.climb === false ? [-1] : cl ? [1, -1] : [];
+  for (const s of sides) {
+    const inn = needIn ? build(loop[0], tIn, s, false) : [];
+    const out = needOut ? build(loop[n - 1], tEnd, s, true) : [];
+    if (needIn && !inn || needOut && !out) continue;
+    return { inn, out };
+  }
+  return null;
+}
+
 /**
  * passes: [{ pts:[[x,y,z]..], closed, entry:'ramp'|'helix'|'plunge'|'none', zTop, helix:{cx,cy,r} }]
  * opts: { safeZ, retractZ, cl, stayDown, rampAngle, feedClear, start, tool, track }
@@ -316,12 +364,26 @@ export function link(passes, opts) {
     last = p;
   };
   let cur = null;
-  for (const pass of passes) {
+  for (let pi = 0; pi < passes.length; pi++) {
+    const pass = passes[pi];
     if (!pass.pts?.length) continue;
     let pts = pass.closed ? [...pass.pts, pass.pts[0]] : pass.pts;
+    let entry = pass.entry || 'plunge';
+    let leadOut = null;
+    if ((pass.wall === true || pass.finish === true) && pass.closed && opts.tool && pass.pts.length >= 3) {
+      // a spring pass bound to the previous pass (same start) continues without a lead-in; the pass before a
+      // spring pass gets no lead-out (the springs repeat the loop in place, the last one leaves)
+      const nx = passes[pi + 1];
+      const bound = (q) => q?.spring && q.pts?.length && d2(q.pts[0], pts[0]) < SAME_XY;
+      const needIn = !(pass.spring && cur && d2(cur, pts[0]) < SAME_XY), needOut = !bound(nx);
+      const ld = leadArcs(pts, opts.tool.diameter, cl, trk, pass, needIn, needOut);
+      if (ld) {
+        if (needIn && ld.inn.length) { pts = [...ld.inn.slice(0, -1), ...pts]; entry = 'plunge'; }
+        if (needOut) leadOut = ld.out.slice(1);
+      }
+    }
     const p0 = pts[0];
     let linked = false;
-    const entry = pass.entry || 'plunge';
     const maxStep = opts.maxStep || 5;
     if (cur && d2(cur, p0) < SAME_XY) {
       // same spot (spring passes, level steps): straight up / down, never lift
@@ -386,7 +448,8 @@ export function link(passes, opts) {
       }
     }
     for (let k = 1; k < pts.length; k++) push(CUT, pts[k]);
-    cur = pts[pts.length - 1];
+    if (leadOut) for (const q of leadOut) push(CUT, q);
+    cur = leadOut?.length ? leadOut[leadOut.length - 1] : pts[pts.length - 1];
   }
   if (cur) push(RAPID, [cur[0], cur[1], safeZ]);
   return moves;

@@ -44,7 +44,28 @@ export const MATERIALS = {
   'Carbon fiber / G10': { Vc: 150, cl: 0.0035, clMin: 0.01, clMax: 0.05 },
 };
 
-const ROUGH = new Set(['adaptive', 'adaptive2d']);
+const ADAPTIVE = new Set(['adaptive', 'adaptive2d']);
+const POCKET = new Set(['pocket', 'pocket2d']);
+const SLOT = new Set(['slot']);
+const FINISH_AE = new Set(['contour', 'contour2d', 'flat', 'parallel', 'scallop', 'steepShallow', 'pencil', 'spiral', 'radial', 'morphedSpiral', 'ramp', 'project']);
+
+// Radial chip thinning: below half-diameter engagement the chip is thinner than the feed per tooth, so the feed
+// can rise to keep the real chip thickness. D = tool diameter, ae = radial engagement (mm). Capped at 2.5.
+export function chipThinFactor(D, ae) {
+  if (!(D > 0) || !(ae > 0) || ae >= D / 2) return 1;
+  return Math.min(2.5, D / (2 * Math.sqrt(D * ae - ae * ae)));
+}
+// Typical radial engagement (mm) for an operation, or null when chip thinning does not apply.
+function defaultAe(opType, D, machine) {
+  if (ADAPTIVE.has(opType)) return 0.15 * D;
+  if (POCKET.has(opType)) return 0.45 * D;
+  if (opType === 'face') return Math.min(0.75 * D, machine.maxWOC || Infinity);
+  if (SLOT.has(opType)) return D;
+  if (FINISH_AE.has(opType)) return Math.min(0.1 * D, 0.5);
+  return null;
+}
+// finishing ops: chip thinning is capped at 1.3 (surface finish matters more than cycle time)
+const THIN_CAP_FINISH = new Set([...FINISH_AE, 'horizontal', 'bore']);
 const FINISH = new Set(['parallel', 'scallop', 'contour', 'steepShallow', 'pencil', 'spiral', 'radial', 'morphedSpiral', 'ramp', 'project', 'chamfer2d', 'engrave', 'trace']);
 
 export const RIGIDITY = {
@@ -53,7 +74,7 @@ export const RIGIDITY = {
   rigid: { name: 'Rigid router (PrintNC, Avid, steel frame)', k: 1 },
   mill: { name: 'Mill (Tormach, benchtop mill)', k: 1.25 },
 };
-// extra = { rigidity, safe, log: { feed, rpm, n } } — log comes from the user's "how did that cut go?" ratings
+// extra = { rigidity, safe, ae (radial engagement, mm), log: { feed, rpm, n } } — log comes from the user's "how did that cut go?" ratings
 export function calcFeeds(opType, tool, materialName, machine = {}, extra = {}) {
   const m = MATERIALS[materialName] || MATERIALS['Aluminum 6061'];
   const D = tool.diameter;
@@ -63,7 +84,10 @@ export function calcFeeds(opType, tool, materialName, machine = {}, extra = {}) 
   rpm = Math.max(rpm, machine.minRPM || 0);
   const flutes = tool.flutes || 2;
   let cl = Math.min(m.clMax, Math.max(m.clMin, m.cl * D));
-  if (ROUGH.has(opType)) cl *= 1.3;           // radial chip thinning at low engagement
+  if (!['vbit', 'chamfer', 'spot', 'drill', 'thread'].includes(tool.type)) {
+    const ae = extra.ae > 0 ? extra.ae : defaultAe(opType, D, machine);
+    if (ae != null) cl *= Math.min(chipThinFactor(D, ae), THIN_CAP_FINISH.has(opType) ? 1.3 : 2.5);   // radial chip thinning at low engagement
+  }
   if (FINISH.has(opType)) cl *= 0.7;
   if (['vbit', 'chamfer', 'spot'].includes(tool.type)) cl *= 0.6;
   const stiff = RIGIDITY[extra.rigidity]?.k ?? 1;

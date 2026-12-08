@@ -18,6 +18,7 @@ const res = { key: 'resolution', label: 'Grid resolution', unit: 'mm', tab: P, d
 const dir = { key: 'direction', label: 'Direction', tab: P, type: 'select', options: ['climb', 'conventional'], def: 'climb' };
 const stepover = (def = 'auto') => ({ key: 'stepover', label: 'Stepover', unit: 'mm', tab: P, def, help: 'Capped by machine max width of cut' });
 const stepdown = (def = 'auto') => ({ key: 'stepdown', label: 'Max stepdown', unit: 'mm', tab: P, def, help: 'Capped by machine max depth of cut' });
+const stepUps = { key: 'stepUps', label: 'Step-up passes', tab: P, def: 'auto', help: 'Extra upward passes between deep levels to remove the stair-steps on slopes' };
 const ramp = [
   { key: 'rampAngle', label: 'Ramp angle', unit: '°', tab: L, def: 3 },
   { key: 'stayDown', label: 'Keep tool down within', unit: 'mm', tab: L, def: 'auto' },
@@ -41,7 +42,7 @@ export const OPS = {
   face: { name: 'Face', group: '2D', icon: 'face', desc: 'Flatten the top of the stock', tools: ['flat', 'face'],
     params: [...heights, stepover('auto'), stepdown('auto'), { key: 'passExtension', label: 'Pass extension', unit: 'mm', tab: P, def: 2 }, ...leaves.slice(1), { key: 'angle', label: 'Pass direction', unit: '°', tab: P, def: 0 }, ...ramp] },
   adaptive2d: { name: '2D Adaptive', group: '2D', icon: 'adaptive', desc: 'Constant-engagement clearing to a single floor', tools: ['flat', 'bull'],
-    params: [...heights, stepover('auto'), stepdown('auto'), ...leaves, dir, { key: 'flatDetect', label: 'Flat area detection', tab: P, type: 'bool', def: true }, rest, res, ...ramp] },
+    params: [...heights, stepover('auto'), stepdown('auto'), stepUps, ...leaves, dir, { key: 'flatDetect', label: 'Flat area detection', tab: P, type: 'bool', def: true }, rest, res, ...ramp] },
   pocket2d: { name: '2D Pocket', group: '2D', icon: 'pocket', desc: 'Clear enclosed pockets', tools: ['flat', 'bull'],
     params: [...heights, stepover('auto'), stepdown('auto'), ...leaves, dir, { key: 'finishPass', label: 'Finishing wall pass', tab: P, type: 'bool', def: true }, spring(1), rest, res, ...ramp] },
   contour2d: { name: '2D Contour', group: '2D', icon: 'contour2d', desc: 'Profile around part edges (cut-out)', tools: ['flat', 'bull', 'ball'],
@@ -82,7 +83,7 @@ export const OPS = {
       { key: 'spotOnly', label: 'Spot only (depth)', unit: 'mm', tab: G, def: 0, help: '>0 = only spot this deep' }] },
   // ---------------- 3D ----------------
   adaptive: { name: 'Adaptive Clearing', group: '3D', icon: 'adaptive3d', desc: 'Constant-engagement 3D roughing', tools: ['flat', 'bull'],
-    params: [...heights, stepover('auto'), stepdown('auto'), { key: 'radialLeave', label: 'Radial stock to leave', unit: 'mm', tab: P, def: 0.2 }, { key: 'axialLeave', label: 'Axial stock to leave', unit: 'mm', tab: P, def: 0.3 },
+    params: [...heights, stepover('auto'), stepdown('auto'), stepUps, { key: 'radialLeave', label: 'Radial stock to leave', unit: 'mm', tab: P, def: 0.2 }, { key: 'axialLeave', label: 'Axial stock to leave', unit: 'mm', tab: P, def: 0.3 },
       dir, { key: 'flatDetect', label: 'Flat area detection', tab: P, type: 'bool', def: true }, rest, res, ...ramp] },
   pocket: { name: 'Pocket Clearing', group: '3D', icon: 'pocket3d', desc: 'Offset-pattern 3D roughing', tools: ['flat', 'bull'],
     params: [...heights, stepover('auto'), stepdown('auto'), { key: 'radialLeave', label: 'Radial stock to leave', unit: 'mm', tab: P, def: 0.2 }, { key: 'axialLeave', label: 'Axial stock to leave', unit: 'mm', tab: P, def: 0.3 }, dir, rest, res, ...ramp] },

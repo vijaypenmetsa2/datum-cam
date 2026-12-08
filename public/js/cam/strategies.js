@@ -5,7 +5,7 @@ import {
 } from './field.js';
 import { detectHoles, flatLevels } from './features.js';
 import { RAPID, CUT, PLUNGE, RAMP } from './link.js';
-import { sliceAbove, offsetRegion, toLoops, outersOnly } from './slice.js';
+import { sliceAbove, offsetRegion, toLoops, outersOnly, boolOp, rectPath, diskPath, offsetRaw, areaMM2, splitRegion, clipOpen, inRegion, toMM, cleanPaths, dropSmall, SCALE } from './slice.js';
 
 // ---- exact (mesh slice + polygon offset) path generation for flat tools. null/false => use the grid method.
 const ROUND_TOOLS = ['ball', 'bull', 'chamfer', 'vbit', 'spot', 'drill'];
@@ -59,6 +59,7 @@ export function resolveParams(type, p, tool, m) {
   // deepest cut one pass may take: machine depth limits, and never more than the cutting flutes (0.5 mm spare)
   q._maxDOC = Math.min(maxDOC, tool.fluteLength > 0 ? tool.fluteLength - 0.5 : Infinity);
   q.springPasses = Math.max(0, Math.round(num(p.springPasses) ?? ({ contour2d: 1, contour: 1, bore: 1, pocket2d: 1 }[type] ?? 0)));
+  q.stepUps = ['adaptive', 'adaptive2d'].includes(type) ? Math.max(0, Math.round(num(p.stepUps) ?? (q.stepdown > 1.5 ? 2 : 0))) : 0;
   q.stayDown = num(p.stayDown) ?? q.stepover * 2.2;
   q.radialLeave = num(p.radialLeave) ?? 0;
   q.axialLeave = num(p.axialLeave) ?? 0;
@@ -176,7 +177,233 @@ function circleLoop(cx, cy, r, step, ccw = true) {
   return pts;
 }
 
+// ---------------------------------------------------------------- exact adaptive clearing (flat / bull tools)
+// Tool-centre space throughout. cutRegion(z) = stock grown by (R - stepover), minus the part above the floor grown by
+// R + radialLeave. A region's "cleared set" E starts outside the stock (or as the helix core of a closed pocket) and
+// grows by one stepover per ring (round offset, clipped to the cutRegion); each ring is the boundary of E, so every
+// pass removes a constant-width strip. Convex tool-path corners are rounded to >= 0.1 D by a morphological closing.
+const sameP = (a, b) => a.X === b.X && a.Y === b.Y;
+function splitClosed(poly, region) { // closed polygon (as an open path, first point repeated) -> pieces inside region, mm
+  const out = clipOpen([poly], region);
+  if (!out.length) return [];
+  const last = o => o[o.length - 1];
+  if (out.length === 1 && sameP(out[0][0], last(out[0])) && out[0].length >= 4) return [{ pts: toMM(out[0].slice(0, -1)), closed: true }];
+  if (out.length > 1 && sameP(out[0][0], poly[0]) && sameP(last(out[out.length - 1]), poly[0])) { const m = out.pop().concat(out[0].slice(1)); out[0] = m; }
+  return out.filter(o => o.length >= 2).map(o => ({ pts: toMM(o), closed: false }));
+}
+// "is any segment of these closed loops (mm) within L of (x,y)?"
+function nearChecker(loops, L) {
+  const cell = Math.max(L, 0.5), map = new Map(), key = (i, j) => i * 100003 + j;
+  for (const lp of loops) for (let a = 0; a < lp.length; a++) {
+    const p = lp[a], q = lp[(a + 1) % lp.length], seg = [p[0], p[1], q[0], q[1]];
+    const i0 = Math.floor((Math.min(p[0], q[0]) - L) / cell), i1 = Math.floor((Math.max(p[0], q[0]) + L) / cell);
+    const j0 = Math.floor((Math.min(p[1], q[1]) - L) / cell), j1 = Math.floor((Math.max(p[1], q[1]) + L) / cell);
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) { const k = key(i, j); (map.get(k) || map.set(k, []).get(k)).push(seg); }
+  }
+  return (x, y) => {
+    const list = map.get(key(Math.floor(x / cell), Math.floor(y / cell)));
+    if (!list) return false;
+    for (const [ax, ay, bx, by] of list) {
+      const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+      const u = l2 > 0 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l2)) : 0;
+      if (Math.hypot(x - ax - u * dx, y - ay - u * dy) <= L) return true;
+    }
+    return false;
+  };
+}
+const closeLoopMM = pts => [...pts, pts[0]];
+
+function clearingExact(ctx) {
+  const { tool, q, stock, part, tris } = ctx;
+  const R = tool.diameter / 2, D = tool.diameter, so = q.stepover, al = q.axialLeave, rl = q.radialLeave;
+  const climb = q.direction !== 'conventional';
+  const top = q.top ?? stock.zmax, bottom = q.bottom ?? part.zmin;
+  const levels = levelsFrom(top, bottom, q.stepdown);
+  if (q.flatDetect && ctx.H) {
+    for (const f of flatLevels(ctx.H)) {
+      const z = f.z + al;
+      if (z < top - 1e-3 && z > bottom + 1e-3 && !levels.some(l => Math.abs(l - z) < 0.05)) levels.push(z);
+    }
+    levels.sort((a, b) => b - a);
+  }
+  const nUp = Math.max(0, Math.round(q.stepUps || 0));
+  const aTol = Math.min(0.01, Math.max(5e-4, q.tolerance / 2)), kTol = arcTolOf(q);
+  const rmin = 0.1 * D, remainThr = (0.25 * so) ** 2, minPiece = Math.max(0.4, 0.6 * so), gapLimit = 1.3 * so;
+  const rect = rectPath(stock.xmin, stock.ymin, stock.xmax, stock.ymax);
+  const bigM = R + 2 * so + 2;
+  const Big = [rectPath(stock.xmin - bigM, stock.ymin - bigM, stock.xmax + bigM, stock.ymax + bigM)];
+  const bigLarge = [rectPath(stock.xmin - bigM - 5, stock.ymin - bigM - 5, stock.xmax + bigM + 5, stock.ymax + bigM + 5)];
+  const rr1 = offsetRaw([rect], R - so, aTol), rrZone = offsetRaw(rr1, 0.01, aTol);
+  const Eout = boolOp('diff', Big, offsetRaw([rect], R, aTol));
+  const keepMemo = new Map(), cutMemo = new Map();
+  const keepAt = z => {
+    const k = z.toFixed(5);
+    if (!keepMemo.has(k)) { const reg = sliceAbove(tris, z - al + 1e-3); keepMemo.set(k, reg.length ? cleanPaths(offsetRegion(reg, R + rl, kTol)) : []); }
+    return keepMemo.get(k);
+  };
+  const cutAt = z => {
+    const k = z.toFixed(5);
+    if (!cutMemo.has(k)) cutMemo.set(k, boolOp('diff', rr1, keepAt(z)));
+    return cutMemo.get(k);
+  };
+
+  // all rings of one connected region of T
+  const growRegion = (comp, E0, E0g, keep, pclip) => {
+    const Ci = comp.paths, region = { rings: [], finish: [], helix: null };
+    const ciZone = offsetRaw(Ci, 0.05, aTol);
+    const open = areaMM2(boolOp('inter', Ci, E0g)) > 0.02;
+    let E, K;
+    if (open) {
+      E = boolOp('inter', E0, offsetRaw(Ci, 2 * so + 0.3, aTol));
+      K = boolOp('diff', boolOp('union', Ci, offsetRaw(E, so + 0.02, aTol)), keep);
+    } else {
+      // helix at the point farthest from the walls: inset the region until it vanishes (bisection)
+      let xs = Infinity, xe = -Infinity, ys = Infinity, ye = -Infinity;
+      for (const pt of Ci[0]) { xs = Math.min(xs, pt.X); xe = Math.max(xe, pt.X); ys = Math.min(ys, pt.Y); ye = Math.max(ye, pt.Y); }
+      let lo = 0, hi = Math.min(xe - xs, ye - ys) / SCALE / 2 + 0.01;
+      for (let it = 0; it < 14; it++) { const mid = (lo + hi) / 2; if (offsetRaw(Ci, -mid, aTol).length) lo = mid; else hi = mid; }
+      const core = splitRegion(offsetRaw(Ci, -lo * 0.98, aTol)).sort((a, b) => b.area - a.area)[0] || { paths: Ci };
+      let cx = 0, cy = 0, n = 0;
+      for (const pt of core.paths[0]) { cx += pt.X; cy += pt.Y; n++; }
+      cx = cx / n / SCALE; cy = cy / n / SCALE;
+      const rh = Math.max(0.05, Math.min(R * 0.5, lo * 0.8));
+      E = [diskPath(cx, cy, rh, aTol)];
+      K = Ci;
+      region.helix = { cx, cy, r: rh };
+    }
+    const Kc = boolOp('diff', bigLarge, K);
+    let remain = areaMM2(boolOp('diff', Ci, E));
+    for (let j = 1; j <= 800 && remain > remainThr; j++) {
+      // grow the cleared set one stepover: offset E together with everything outside K (so the walls drop out of the
+      // offset and only the free front moves), then round the corners (closing) and clip back to K
+      const Su = offsetRaw(dropSmall(boolOp('union', E, Kc)), so, aTol);
+      let En = boolOp('inter', offsetRaw(offsetRaw(Su, rmin, aTol), -rmin, aTol), K);
+      if (!En.length) break;
+      const extract = paths => {
+        const out = [];
+        for (const path of paths) for (const pc of splitClosed([...path, path[0]], pclip)) {
+          const mid = pc.pts[pc.pts.length >> 1];
+          if (!inRegion(ciZone, mid[0], mid[1])) continue;
+          if (polyLength(pc.closed ? closeLoopMM(pc.pts) : pc.pts) < minPiece) continue;
+          out.push(pc);
+        }
+        return out;
+      };
+      let pieces = extract(En), sharp = null;
+      // engagement guard: where the rounded ring lies farther than 1.3 stepover from the previous cleared boundary
+      // (a rounded concave corner), keep the exact offset there (the "relief"): the ring stays inside the limit
+      if (pieces.length) {
+        const near = nearChecker(E.map(toMM), gapLimit), bad = [];
+        for (const pc of pieces) {
+          const pts = pc.closed ? closeLoopMM(pc.pts) : pc.pts;
+          for (let i = 0; i < pts.length; i++) {
+            const a = pts[i], b = pts[i + 1];
+            if (!near(a[0], a[1])) bad.push(a);
+            if (b) { const L = Math.hypot(b[0] - a[0], b[1] - a[1]), m = Math.floor(L / (0.5 * so)) + 1; for (let s = 1; s < m && L > 0.5 * so; s++) { const t = s / m, x = a[0] + (b[0] - a[0]) * t, y = a[1] + (b[1] - a[1]) * t; if (!near(x, y)) bad.push([x, y]); } }
+          }
+        }
+        if (bad.length) {
+          const disks = [], rz = 2 * rmin + 0.5 * so;
+          sharp = [];
+          for (const b of bad) { if (sharp.length && sharp.some(c => Math.hypot(b[0] - c[0], b[1] - c[1]) < 0.5 * rz)) continue; sharp.push(b); disks.push(diskPath(b[0], b[1], rz, aTol)); if (disks.length > 400) break; }
+          sharp = { pts: sharp, r: rz };
+          const zone = boolOp('union', disks), N = boolOp('inter', Su, K);
+          En = cleanPaths(dropSmall(boolOp('union', N.length ? boolOp('inter', N, zone) : [], boolOp('diff', En, zone)), 0.0005), 0.01);
+          pieces = extract(En);
+        }
+      }
+      if (pieces.length) region.rings.push({ j, pieces, sharp });
+      const grew = areaMM2(En) - areaMM2(E);
+      E = En;
+      remain = areaMM2(boolOp('diff', Ci, E));
+      if (grew < 1e-5) break;
+    }
+    if (keep.length) {
+      const wall = offsetRaw(keep, 0.02, aTol);
+      for (const path of Ci) for (const pc of splitClosed([...path, path[0]], wall)) if (polyLength(pc.closed ? closeLoopMM(pc.pts) : pc.pts) >= 0.3) region.finish.push(pc);
+    }
+    return region;
+  };
+
+  const planRegions = (z, T, E0) => {
+    const comps = splitRegion(T).filter(c => c.area > (0.5 * so) ** 2);
+    if (!comps.length) return [];
+    const keep = keepAt(z), E0g = offsetRaw(E0, so + 0.05, aTol);
+    const pclip = boolOp('diff', rrZone, offsetRaw(keep, 0.01, aTol));
+    return comps.map(c => growRegion(c, E0, E0g, keep, pclip)).filter(r => r.rings.length || r.finish.length || r.helix);
+  };
+
+  const passes = [];
+  let cur = [stock.xmin - R, stock.ymin - R];
+  const dist = (pc, p) => { // distance from p to a piece's start (closed pieces start anywhere)
+    if (!pc.closed) return Math.hypot(pc.pts[0][0] - p[0], pc.pts[0][1] - p[1]);
+    let m = Infinity; const st = Math.max(1, pc.pts.length >> 6);
+    for (let i = 0; i < pc.pts.length; i += st) m = Math.min(m, Math.hypot(pc.pts[i][0] - p[0], pc.pts[i][1] - p[1]));
+    return m;
+  };
+  const emitPieces = (list, z, zTop, tag) => {
+    const left = list.slice();
+    while (left.length) {
+      let bi = 0, bd = Infinity;
+      left.forEach((pc, i) => { const d = dist(pc, cur); if (d < bd) { bd = d; bi = i; } });
+      const pc = left.splice(bi, 1)[0];
+      let pts = pc.pts;
+      if (pc.closed) {
+        let bk = 0, b2 = Infinity;
+        for (let i = 0; i < pts.length; i++) { const d = Math.hypot(pts[i][0] - cur[0], pts[i][1] - cur[1]); if (d < b2) { b2 = d; bk = i; } }
+        if (bk) pts = [...pts.slice(bk), ...pts.slice(0, bk)];
+      }
+      if (!climb) pts = pts.slice().reverse();
+      let sp = pc.closed ? simplify([...pts, pts[0]], EXACT_SIMPLIFY).slice(0, -1) : simplify(pts, EXACT_SIMPLIFY);
+      if (sp.length < 2 || (pc.closed && sp.length < 3)) continue;
+      passes.push({ pts: with3(sp, z), closed: pc.closed, entry: 'plunge', zTop, ...tag });
+      cur = pc.closed ? sp[0] : sp[sp.length - 1];
+    }
+  };
+  const emitRegions = (regions, z, zTop, stepUp) => {
+    const left = regions.slice();
+    const startOf = r => { const l = r.helix ? [{ pts: [[r.helix.cx, r.helix.cy]], closed: false }] : (r.rings[0] ? r.rings[0].pieces : r.finish); return Math.min(...l.map(pc => dist(pc, cur))); };
+    let id = 0;
+    while (left.length) {
+      let bi = 0, bd = Infinity;
+      left.forEach((r, i) => { const d = startOf(r); if (d < bd) { bd = d; bi = i; } });
+      const r = left.splice(bi, 1)[0], base = { region: `${z.toFixed(4)}:${stepUp ? 'u' : 'l'}:${id++}`, level: z };
+      if (r.helix) {
+        const { cx, cy, r: rh } = r.helix, n = Math.max(24, Math.ceil(2 * Math.PI * rh / (arcTolOf(q) * 40)));
+        const pts = []; for (let i = 0; i < n; i++) { const a = (climb ? 1 : -1) * 2 * Math.PI * i / n; pts.push([cx + rh * Math.cos(a), cy + rh * Math.sin(a)]); }
+        passes.push({ pts: with3(pts, z), closed: true, entry: 'helix', helix: r.helix, zTop, ring: 0, ...base });
+        cur = pts[0];
+      }
+      for (const ring of r.rings) {
+        emitPieces(ring.pieces, z, zTop, { ...base, ring: ring.j, ...(ring.sharp ? { sharp: ring.sharp } : {}) });
+      }
+      emitPieces(r.finish, z, zTop, { ...base, ring: 1e6, wall: true, finish: true });
+    }
+  };
+
+  let zPrev = top;
+  levels.forEach((z, li) => {
+    const T = cutAt(z);
+    if (T.length) emitRegions(planRegions(z, T, Eout), z, zPrev, false);
+    if (li > 0 && nUp > 0 && zPrev - z > 0.05) {
+      // step-ups: cut upward from this level; at each height only the strip the previous cut could not reach
+      let Clow = T;
+      for (let k = 1; k <= nUp; k++) {
+        const zk = z + k * (zPrev - z) / (nUp + 1), Ck = cutAt(zk);
+        const Tk = boolOp('diff', Ck, Clow);
+        const Tn = Tk.length ? offsetRaw(offsetRaw(Tk, -0.02, aTol), 0.02, aTol) : [];
+        if (Tn.length) emitRegions(planRegions(zk, Tn, boolOp('union', Eout, Clow)), zk, zPrev, true);
+        Clow = Ck;
+      }
+    }
+    zPrev = z;
+  });
+  const Cl = clMap(ctx.Hfix || ctx.H, tool, rl);
+  return { passes, cl: offsetGrid(Cl, al), stayDown: q.stayDown, ordered: 'as-is' };
+}
+
 function clearing(ctx, mode, enclosedOnly) { // eslint-disable-line prefer-const
+  if (mode === 'adaptive' && !enclosedOnly && !ctx.Hfix && exactTool(ctx, true) && !(ctx.q.restOnly && ctx.remain)) return clearingExact(ctx);
   const { H, tool, q, stock, part, warn } = ctx;
   const R = tool.diameter / 2, so = q.stepover, g = H;
   const Cl = clMap(ctx.Hfix || H, tool, q.radialLeave);
@@ -368,7 +595,7 @@ function contour2dExact(ctx) {
     for (const [oi, loops] of loopsByOff.entries()) for (const lp of loops) {
       let pts = with3(lp, z);
       if (q.tabs && z < tabTop) pts = applyTabs(pts, Number(q.tabCount) || 4, tabW, tabTop, 0.1, picked, ctx.fixtures, R);
-      const pass = { pts, closed: true, entry: 'ramp', zTop: zPrev };
+      const pass = { pts, closed: true, entry: 'ramp', zTop: zPrev, wall: true, climb };
       passes.push(li === levels.length - 1 && oi === loopsByOff.length - 1 ? springCopy(pass, q.springPasses) : pass);
     }
     zPrev = z;
@@ -407,7 +634,7 @@ function contour2dGrid(ctx) {
     for (const [oi, loops] of loopsByOff.entries()) for (const lp of loops) {
       let pts = with3(lp, z);
       if (q.tabs && z < tabTop) pts = applyTabs(pts, Number(q.tabCount) || 4, tabW, tabTop, g.res * 0.5, picked, ctx.fixtures, R);
-      const pass = { pts, closed: true, entry: 'ramp', zTop: zPrev };
+      const pass = { pts, closed: true, entry: 'ramp', zTop: zPrev, wall: true, climb };
       passes.push(li === levels.length - 1 && oi === loopsByOff.length - 1 ? springCopy(pass, q.springPasses) : pass);
     }
     zPrev = z;
@@ -880,7 +1107,7 @@ function waterline(ctx, fp, levels, slopeMin, slopeMax, rampMode) {
             let s = 0;
             p3 = r.pts.map((p, i) => { if (i) s += Math.hypot(p[0] - r.pts[i - 1][0], p[1] - r.pts[i - 1][1]); const zz = zPrev + (z - zPrev) * (s / L); return [p[0], p[1], Math.max(zz, fp.zAt(p[0], p[1]))]; });
           } else p3 = with3(r.pts, z);
-          passes.push({ pts: simplify(p3, EXACT_SIMPLIFY), closed: r.closed && !rampMode, entry: 'plunge', zTop: z, level: z });
+          passes.push({ pts: simplify(p3, EXACT_SIMPLIFY), closed: r.closed && !rampMode, entry: 'plunge', zTop: z, level: z, ...(r.closed && !rampMode ? { wall: true, climb } : {}) });
         }
         zPrev = z;
         continue;
@@ -916,7 +1143,7 @@ function waterline(ctx, fp, levels, slopeMin, slopeMax, rampMode) {
           let s = 0;
           p3 = r.pts.map((p, i) => { if (i) s += Math.hypot(p[0] - r.pts[i - 1][0], p[1] - r.pts[i - 1][1]); const zz = zPrev + (z - zPrev) * (s / L); return [p[0], p[1], Math.max(zz, fp.zAt(p[0], p[1]))]; });
         } else p3 = with3(r.pts, z);
-        passes.push({ pts: simplify(p3, q.tolerance), closed: r.closed && !rampMode, entry: 'plunge', zTop: z, level: z });
+        passes.push({ pts: simplify(p3, q.tolerance), closed: r.closed && !rampMode, entry: 'plunge', zTop: z, level: z, ...(r.closed && !rampMode ? { wall: true, climb } : {}) });
       }
     }
     zPrev = z;
@@ -1106,6 +1333,7 @@ function flatOps(ctx, full) {
     if (full) offs.reverse();
     offs.forEach((d, oi) => { for (const c of isoLoops(B, g, d, g.res * 3)) {
       const pass = { pts: with3(orient(simplify(c.pts, 0.005), fB, false, climb), f.z + q.axialLeave), closed: c.closed, entry: 'plunge', zTop: f.z + 1 };
+      if (c.closed && (full ? oi === offs.length - 1 : oi === 0)) { pass.wall = true; pass.climb = climb; }
       // spring passes (flat): repeat the ring next to the wall (the last one, offsets run inside-out)
       passes.push(full && oi === offs.length - 1 ? springCopy(pass, q.springPasses) : pass);
     } });

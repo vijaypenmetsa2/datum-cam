@@ -34,10 +34,10 @@ export class StockSim {
     geo.boundingSphere = new THREE.Box3(new THREE.Vector3(stock.xmin, stock.ymin, stock.zmin), new THREE.Vector3(stock.xmax, stock.ymax, stock.zmax)).getBoundingSphere(new THREE.Sphere());
     const mat = new THREE.MeshStandardMaterial({ vertexColors: true, alphaTest: 0.01, flatShading: false, metalness: 0.25, roughness: 0.55, side: THREE.DoubleSide });
     this.mesh = new THREE.Mesh(geo, mat);
-    // side skirt so the block reads as a solid
-    this.skirt = this.makeSkirt();
+    this.bottom = this.makeBottom(geo, mat);
+    this.makeWalls(mat);
     this.group = new THREE.Group();
-    this.group.add(this.mesh, this.skirt);
+    this.group.add(this.mesh, this.bottom, this.walls);
     this.dirty = true; this.dirtyRect = null;
     this.markAllDirty();
     this.sync();
@@ -45,12 +45,68 @@ export class StockSim {
 
   markAllDirty() { this.dirty = true; this.dirtyRect = { i0: 0, i1: this.nx - 1, j0: 0, j1: this.ny - 1 }; }
 
-  makeSkirt() {
-    const s = this.stock;
-    const geo = new THREE.BoxGeometry(s.xmax - s.xmin, s.ymax - s.ymin, s.zmax - s.zmin);
-    const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0x8c96a3, transparent: true, opacity: 0.18, depthWrite: false }));
-    m.position.set((s.xmin + s.xmax) / 2, (s.ymin + s.ymax) / 2, (s.zmin + s.zmax) / 2);
-    return m;
+  // opaque underside at zmin sharing the top's index buffer; alpha 0 where the top is cut through
+  makeBottom(top, mat) {
+    const st = this.stock, n = this.pos.count, P = new Float32Array(n * 3), C = new Float32Array(n * 4), N = new Float32Array(n * 3);
+    for (let k = 0; k < this.nx * this.ny; k++) {
+      const v = this.map[k], i = k % this.nx, j = (k - i) / this.nx;
+      P[v * 3] = st.xmin + i * this.rx; P[v * 3 + 1] = st.ymin + j * this.ry; P[v * 3 + 2] = st.zmin;
+      C[v * 4] = 0.78; C[v * 4 + 1] = 0.6; C[v * 4 + 2] = 0.38; C[v * 4 + 3] = 1;
+      N[v * 3 + 2] = 1; // flipped automatically when seen from below (DoubleSide)
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(P, 3));
+    g.setAttribute('normal', new THREE.BufferAttribute(N, 3));
+    g.setAttribute('color', new THREE.BufferAttribute(C, 4));
+    g.setIndex(top.index);
+    g.boundingSphere = top.boundingSphere;
+    this.bcolors = g.attributes.color;
+    return new THREE.Mesh(g, mat);
+  }
+
+  // four outward-facing side walls: per border cell a top vertex (follows the surface) and a bottom vertex at zmin
+  makeWalls(mat) {
+    const { nx, ny, stock: st } = this;
+    this.wallN = [nx, ny, nx, ny];
+    this.wallBase = []; let tot = 0;
+    for (const n of this.wallN) { this.wallBase.push(tot); tot += 2 * n; }
+    const P = new Float32Array(tot * 3), C = new Float32Array(tot * 4), N = new Float32Array(tot * 3), idx = [];
+    const nrm = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+    for (let sd = 0; sd < 4; sd++) {
+      const n = this.wallN[sd], b = this.wallBase[sd];
+      for (let m = 0; m < n; m++) {
+        const o = b + 2 * m;
+        for (let q = 0; q < 2; q++) { N[(o + q) * 3] = nrm[sd][0]; N[(o + q) * 3 + 1] = nrm[sd][1]; }
+        if (m < n - 1) idx.push(o, o + 1, o + 2, o + 2, o + 1, o + 3);
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(P, 3));
+    g.setAttribute('normal', new THREE.BufferAttribute(N, 3));
+    g.setAttribute('color', new THREE.BufferAttribute(C, 4));
+    g.setIndex(idx);
+    g.boundingSphere = this.geo.boundingSphere;
+    this.wpos = g.attributes.position; this.wcolors = g.attributes.color;
+    this.walls = new THREE.Mesh(g, mat);
+    // bottom vertices are static
+    for (let k = 0; k < nx * ny; k++) {
+      const i = k % nx, j = (k - i) / nx;
+      if (j === 0) this._wallBottom(0, i, i, j);
+      if (i === nx - 1) this._wallBottom(1, j, i, j);
+      if (j === ny - 1) this._wallBottom(2, nx - 1 - i, i, j);
+      if (i === 0) this._wallBottom(3, ny - 1 - j, i, j);
+    }
+  }
+
+  _wallBottom(sd, m, i, j) {
+    const o = (this.wallBase[sd] + 2 * m + 1) * 3, P = this.wpos.array;
+    P[o] = this.stock.xmin + i * this.rx; P[o + 1] = this.stock.ymin + j * this.ry; P[o + 2] = this.stock.zmin;
+  }
+
+  _wallSet(sd, m, x, y, z, r, g, b, a) {
+    const o = this.wallBase[sd] + 2 * m, P = this.wpos.array, C = this.wcolors.array;
+    P[o * 3] = x; P[o * 3 + 1] = y; P[o * 3 + 2] = z;
+    for (let q = 0; q < 2; q++) { const c = (o + q) * 4; C[c] = r; C[c + 1] = g; C[c + 2] = b; C[c + 3] = a; }
   }
 
   // remember the current stock as the starting point for rewinds
@@ -175,7 +231,8 @@ export class StockSim {
     const i0 = Math.max(0, d.i0 - 1), i1 = Math.min(nx - 1, d.i1 + 1);
     const j0 = Math.max(0, d.j0 - 1), j1 = Math.min(ny - 1, d.j1 + 1);
     const top = stock.zmax, zmin = stock.zmin, span = Math.max(1, stock.zmax - stock.zmin);
-    const P = pos.array, C = colors.array, N = normals.array;
+    const P = pos.array, C = colors.array, N = normals.array, BC = this.bcolors.array;
+    let wallTouched = false;
     const { dx, dy, snx, sny } = this;
     for (let j = j0; j <= j1; j++) {
       for (let i = i0; i <= i1; i++) {
@@ -187,6 +244,15 @@ export class StockSim {
         else { r = 0.62 - cut * 0.25; g = 0.68 - cut * 0.2; b = 0.76 - cut * 0.1; }
         if (partHeight && partHeight(k) - hk > 0.05) { r = 1; g = 0.15; b = 0.15; } // gouge
         C[c4] = r; C[c4 + 1] = g; C[c4 + 2] = b; C[c4 + 3] = thru ? 0 : 1;
+        BC[c4 + 3] = thru ? 0 : 1;
+        if (i === 0 || j === 0 || i === nx - 1 || j === ny - 1) {
+          wallTouched = true;
+          const x = P[v], y = P[v + 1], z = P[v + 2], a = thru ? 0 : 1;
+          if (j === 0) this._wallSet(0, i, x, y, z, r, g, b, a);
+          if (i === nx - 1) this._wallSet(1, j, x, y, z, r, g, b, a);
+          if (j === ny - 1) this._wallSet(2, nx - 1 - i, x, y, z, r, g, b, a);
+          if (i === 0) this._wallSet(3, ny - 1 - j, x, y, z, r, g, b, a);
+        }
         // stored exact normal (0,0,1 for never-touched cells; horizontal for wall tops)
         const sx = snx[k], sy = sny[k], q = 1 - sx * sx - sy * sy;
         N[v] = sx; N[v + 1] = sy; N[v + 2] = q > 0 ? Math.sqrt(q) : 0;
@@ -195,12 +261,13 @@ export class StockSim {
     // rows are contiguous in the PlaneGeometry: one range per attribute covering the spanned rows
     const full = i0 === 0 && i1 === nx - 1 && j0 === 0 && j1 === ny - 1;
     const r0 = ny - 1 - j1, r1 = ny - 1 - j0;
-    for (const a of [pos, colors, normals]) {
+    for (const a of [pos, colors, normals, this.bcolors]) {
       const sz = a.itemSize;
       a.clearUpdateRanges();
       if (!full) a.addUpdateRange(r0 * nx * sz, (r1 - r0 + 1) * nx * sz);
       a.needsUpdate = true;
     }
+    if (wallTouched) for (const a of [this.wpos, this.wcolors]) { a.clearUpdateRanges(); a.needsUpdate = true; }
     this.dirty = false; this.dirtyRect = null;
   }
 }
