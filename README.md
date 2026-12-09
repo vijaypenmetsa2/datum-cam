@@ -16,11 +16,11 @@ They therefore always use your subscription login and never pay-per-token API bi
 
 ## Download (Windows)
 
-Get **Datum-CAM-<version>-portable.exe** from the [latest release](../../releases/latest) and double-click it. No install is needed.
+Download **Datum-CAM-Setup-<version>.exe** from the [latest release](../../releases/latest) and double-click it. Setup installs Datum CAM for your Windows account, adds Start menu and desktop shortcuts, and opens the app. To uninstall it, open **Settings → Apps → Installed apps → Datum CAM → Uninstall**. Your saved projects and settings are kept.
 
-- **First launch:** it takes a few seconds to unpack.
+- **Coming from the portable app:** close Datum CAM, then run Setup using the same Windows account. Your projects, tools and settings carry over. The portable executable is also available for users who prefer it.
 - **SmartScreen:** the app is unsigned, so Windows may warn you. Click *More info → Run anyway*.
-- **Updates:** from 1.8.0 on, the app checks for new versions by itself. When one is out, an *Update* button appears at the top. One click downloads it, swaps the .exe and restarts.
+- **Updates:** click the update button when a newer release is available. Installed copies download and run the new installer. Portable copies from v2.1.0 can also choose **Install as an app** when the matching installer is available.
 - **AI:** you need [Claude Code](https://claude.com/claude-code) and/or the [Codex CLI](https://github.com/openai/codex) installed and signed in once with your subscription.
 
 ## Quick start (from source)
@@ -38,7 +38,7 @@ npm start       # → http://localhost:5173
 ### Desktop app (.exe)
 
 ```bash
-npm run dist    # → dist/Datum-CAM-1.0.0-portable.exe (single file, no install)
+npm run dist    # builds the Windows x64 installer and portable executable in dist/
 npm run app     # run the desktop window without packaging
 ```
 

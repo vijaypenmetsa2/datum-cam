@@ -1,6 +1,4 @@
-// Built-in updater for the portable exe (electron-updater can't do portable builds).
-// Checks GitHub releases, downloads the new exe next to the old one, then a small
-// PowerShell script swaps the files after this app quits and starts the new one.
+// Windows updater for installed and portable copies. The helper runs after Electron exits.
 import express from 'express';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -12,6 +10,38 @@ import { spawn } from 'node:child_process';
 
 const DEFAULT_API = 'https://api.github.com/repos/vijaypenmetsa2/datum-cam/releases/latest';
 const ASSET_RE = /^Datum-CAM-.*-portable\.exe$/;
+const SETUP_RE = /^Datum-CAM-Setup-.*\.exe$/i;
+export const UPDATE_DIR = () => path.join(os.tmpdir(), 'Datum CAM update');
+
+// Which release file to use: the installer for installed copies (and to move portable copies over to
+// an installed app), else the portable exe. mode: 'installed' | 'portable' | 'dev'.
+export function pickAssets(assets) {
+  const list = assets || [];
+  return { setup: list.find(a => SETUP_RE.test(a.name || '')) || null, portable: list.find(a => ASSET_RE.test(a.name || '')) || null };
+}
+export function updatePlan(mode, { setup, portable }, latest, current) {
+  const available = !!latest && compareVersions(latest, current) > 0;
+  const canAutoUpdate = mode === 'installed' ? !!setup : mode === 'portable' ? !!(setup || portable) : false;
+  const useInstaller = mode === 'installed' || (mode === 'portable' && !!setup);
+  const installOffer = mode === 'portable' && !!setup && !!latest && compareVersions(latest, current) >= 0;
+  return { available, canAutoUpdate, useInstaller, installOffer };
+}
+
+// Runs the downloaded installer silently once this app has quit; --force-run starts the app afterwards.
+export function buildInstallerScript({ pid, setup }) {
+  return `$ErrorActionPreference = 'SilentlyContinue'
+$pidToWait = ${Number(pid)}
+$setup = '${psq(setup)}'
+try { Wait-Process -Id $pidToWait -Timeout 60 } catch {}
+Start-Sleep -Milliseconds 800
+Start-Process -FilePath $setup -ArgumentList '/S','--force-run' -Wait
+for ($i = 0; $i -lt 30; $i++) {
+  if (-not (Test-Path -LiteralPath $setup)) { break }
+  try { Remove-Item -LiteralPath $setup -Force -ErrorAction Stop } catch { Start-Sleep -Seconds 2 }
+}
+Remove-Item -LiteralPath $PSCommandPath -Force
+`;
+}
 const CACHE_MS = 10 * 60 * 1000;
 
 function parseVersion(v) {
@@ -138,7 +168,8 @@ export function launchOutsideApp(script) {
   });
 }
 
-export function updateRouter({ version, onQuit } = {}) {
+export function updateRouter({ version, onQuit, mode } = {}) {
+  const runMode = () => (typeof mode === 'function' ? mode() : mode) || (process.env.PORTABLE_EXECUTABLE_FILE ? 'portable' : 'dev');
   const router = express.Router();
   let cache = null; // { at, data, asset }
   let applying = false;
@@ -148,21 +179,23 @@ export function updateRouter({ version, onQuit } = {}) {
     let out;
     try {
       const rel = await fetchJson(process.env.DATUM_UPDATE_API || DEFAULT_API);
-      const asset = (rel.assets || []).find(a => ASSET_RE.test(a.name || '')) || null;
+      const assets = pickAssets(rel.assets);
       const latest = String(rel.tag_name || '').replace(/^v/i, '');
       const notes = String(rel.body || '').trim().slice(0, 1500);
+      const plan = updatePlan(runMode(), assets, latest, version);
+      const asset = plan.useInstaller ? assets.setup : assets.portable;
       out = {
-        at: Date.now(), asset,
+        at: Date.now(), asset, useInstaller: plan.useInstaller,
         data: {
-          available: !!latest && compareVersions(latest, version) > 0,
+          available: plan.available, installOffer: plan.installOffer, mode: runMode(),
           current: version, latest, notes, url: rel.html_url || '',
           size: asset?.size ?? 0,
-          canAutoUpdate: !!process.env.PORTABLE_EXECUTABLE_FILE && !!asset,
+          canAutoUpdate: plan.canAutoUpdate,
         },
       };
     } catch (e) {
       // don't cache failures for long
-      return { at: Date.now() - CACHE_MS + 30000, asset: null, data: { available: false, current: version, error: "Couldn't check for updates (" + (e.message || 'offline') + ').' } };
+      return { at: Date.now() - CACHE_MS + 30000, asset: null, useInstaller: false, data: { available: false, current: version, error: "Couldn't check for updates (" + (e.message || 'offline') + ').' } };
     }
     cache = out;
     return out;
@@ -173,7 +206,7 @@ export function updateRouter({ version, onQuit } = {}) {
     catch (e) { res.json({ available: false, error: String(e.message || e) }); }
   });
 
-  router.post('/apply', async (req, res) => {
+  const run = install => async (req, res) => {
     res.setHeader('Content-Type', 'application/x-ndjson');
     res.setHeader('Cache-Control', 'no-cache');
     res.flushHeaders();
@@ -186,10 +219,11 @@ export function updateRouter({ version, onQuit } = {}) {
     if (applying) { emit({ type: 'error', message: 'An update is already being downloaded.' }); return res.end(); }
     applying = true;
     try {
-      if (!exe) throw new Error('This copy cannot update itself. Please use the download page instead.');
-      const { asset, data } = await check(true);
-      if (!asset || !data.available) throw new Error('There is no newer version to install.');
-      tmp = path.join(path.dirname(exe), 'Datum-CAM-update.tmp');
+      const { asset, data, useInstaller } = await check(true);
+      if (!data.canAutoUpdate || !asset || (!useInstaller && !exe)) throw new Error('This copy cannot update itself. Please use the download page instead.');
+      if (install ? !data.installOffer : !data.available) throw new Error('There is no applicable installer or update for this copy.');
+      if (useInstaller) { fs.mkdirSync(UPDATE_DIR(), { recursive: true }); tmp = path.join(UPDATE_DIR(), 'Datum-CAM-Setup.exe'); }
+      else tmp = path.join(path.dirname(exe), 'Datum-CAM-update.tmp');
       const dl = await getFollow(asset.browser_download_url, { 'User-Agent': 'Datum-CAM-updater', Accept: 'application/octet-stream' }, ac.signal);
       const total = Number(asset.size) || Number(dl.headers['content-length']) || 0;
       const hash = crypto.createHash('sha256');
@@ -211,7 +245,9 @@ export function updateRouter({ version, onQuit } = {}) {
       if (m && hash.digest('hex') !== m[1].toLowerCase()) throw new Error('The downloaded file failed its safety check. Please try again.');
 
       const script = path.join(os.tmpdir(), `datum-cam-update-${process.pid}.ps1`);
-      fs.writeFileSync(script, '\ufeff' + buildScript({ pid: process.pid, exe, tmp }), 'utf8'); // BOM so Windows PowerShell reads non-ASCII paths correctly
+      const body = useInstaller ? buildInstallerScript({ pid: process.pid, setup: tmp }) : buildScript({ pid: process.pid, exe, tmp });
+      fs.writeFileSync(script, '\ufeff' + body, 'utf8'); // BOM so Windows PowerShell reads non-ASCII paths correctly
+      if (useInstaller) tmp = null; // the script runs the installer, then deletes it
       await launchOutsideApp(script);
       finished = true;
       emit({ type: 'ready' });
@@ -221,7 +257,9 @@ export function updateRouter({ version, onQuit } = {}) {
       cleanup();
       if (!res.writableEnded) { emit({ type: 'error', message: String(e.message || e) }); res.end(); }
     } finally { applying = false; }
-  });
+  };
+  router.post('/apply', run(false));
+  router.post('/install', run(true)); // portable copy -> installed app (same or newer version)
 
   return router;
 }

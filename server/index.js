@@ -21,7 +21,7 @@ app.use('/api', (req, res, next) => {
 });
 app.use(express.json({ limit: '80mb' }));
 app.use('/api/ncsender', ncsender);
-app.use('/api/update', updateRouter({ version: pkgVersion, onQuit: () => serverOptions.onQuit?.() }));
+app.use('/api/update', updateRouter({ version: pkgVersion, onQuit: () => serverOptions.onQuit?.(), mode: () => serverOptions.mode }));
 
 app.use('/', express.static(path.join(root, 'public')));
 // packaged app: Three.js addons are copied to vendor/three-addons (see scripts/prepare-dist.mjs)
@@ -97,6 +97,7 @@ app.post('/api/ai/ask', async (req, res) => {
 export function startServer(port = Number(process.env.PORT) || 5173, options = {}) {
   if (port && typeof port === 'object') { options = port; port = Number(process.env.PORT) || 5173; }
   if (options.onQuit) serverOptions.onQuit = options.onQuit;
+  if (options.mode) serverOptions.mode = options.mode; // 'installed' | 'portable' (desktop app), else dev
   return new Promise((resolve, reject) => {
     const srv = http.createServer(app);
     srv.once('listening', () => resolve(srv.address().port));

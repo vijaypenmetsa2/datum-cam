@@ -31,9 +31,15 @@ if (gotLock && portableExe) {
   }
 }
 
+// installed app: clear an installer left over from a previous update
+if (gotLock && !portableExe && app.isPackaged) {
+  try { fs.rmSync(path.join(app.getPath('temp'), 'Datum CAM update'), { recursive: true, force: true }); } catch { /* ignore */ }
+}
+
 let win = null;
 async function createWindow() {
-  const port = await startServer(PREFERRED_PORT, { onQuit: () => app.quit() });
+  const mode = portableExe ? 'portable' : app.isPackaged ? 'installed' : 'dev';
+  const port = await startServer(PREFERRED_PORT, { onQuit: () => app.quit(), mode });
   win = new BrowserWindow({
     width: 1600, height: 960, minWidth: 1000, minHeight: 640,
     backgroundColor: '#14171b', title: 'Datum CAM', show: false,

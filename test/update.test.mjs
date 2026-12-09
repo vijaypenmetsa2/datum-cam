@@ -3,7 +3,7 @@ import http from 'node:http';
 
 process.env.DATUM_UPDATE_ALLOW_HTTP_LOCAL = '1';
 delete process.env.PORTABLE_EXECUTABLE_FILE;
-const { compareVersions, isAllowedHost } = await import('../server/update.js');
+const { compareVersions, isAllowedHost, pickAssets, updatePlan } = await import('../server/update.js');
 const { startServer } = await import('../server/index.js');
 
 // compareVersions
@@ -17,6 +17,20 @@ assert.equal(compareVersions('2.0.0', '2.0.0-rc.1'), 1);
 assert.equal(compareVersions('2.0.0-beta.2', '2.0.0-beta.10'), -1);
 assert.equal(compareVersions('2.0.0-alpha', '2.0.0-beta'), -1);
 assert.equal(compareVersions('1.2', '1.2.0'), 0);
+
+const both = pickAssets([{ name: 'Datum-CAM-2.1.0-portable.exe' }, { name: 'Datum-CAM-Setup-2.1.0.exe' }]);
+assert.equal(both.setup.name, 'Datum-CAM-Setup-2.1.0.exe');
+assert.equal(both.portable.name, 'Datum-CAM-2.1.0-portable.exe');
+assert.deepEqual(updatePlan('portable', both, '2.1.0', '2.1.0'), {
+  available: false, canAutoUpdate: true, useInstaller: true, installOffer: true,
+});
+assert.deepEqual(updatePlan('installed', both, '2.1.0', '2.0.0'), {
+  available: true, canAutoUpdate: true, useInstaller: true, installOffer: false,
+});
+assert.equal(updatePlan('portable', both, '2.1.0', '2.2.0').installOffer, false);
+const portableOnly = pickAssets([both.portable]);
+assert.equal(updatePlan('installed', portableOnly, '2.1.0', '2.0.0').canAutoUpdate, false);
+assert.equal(updatePlan('portable', portableOnly, '2.1.0', '2.0.0').useInstaller, false);
 
 // isAllowedHost
 for (const u of ['https://github.com/a/b', 'https://api.github.com/x', 'https://objects.githubusercontent.com/y', 'https://release-assets.githubusercontent.com/z'])
