@@ -43,11 +43,24 @@ export async function loadModelFile(file) {
       const r = ext === 'brep' ? lib.ReadBrepFile(data, params) : (ext.startsWith('ig') ? lib.ReadIgesFile(data, params) : lib.ReadStepFile(data, params));
       if (!r.success) throw new Error('Could not read CAD file');
       const group = new THREE.Group();
+      let faceBase = 0; // keeps B-rep face ids globally unique across meshes
       for (const m of r.meshes) {
-        const g = new THREE.BufferGeometry();
+        let g = new THREE.BufferGeometry();
         g.setAttribute('position', new THREE.Float32BufferAttribute(m.attributes.position.array, 3));
         if (m.attributes.normal) g.setAttribute('normal', new THREE.Float32BufferAttribute(m.attributes.normal.array, 3));
         if (m.index) g.setIndex(new THREE.Uint32BufferAttribute(Uint32Array.from(m.index.array), 1));
+        if (m.index && m.brep_faces?.length) {
+          // de-index so each corner can carry its triangle's B-rep face id
+          g = g.toNonIndexed();
+          const nTri = g.attributes.position.count / 3, fid = new Float32Array(nTri * 3);
+          let maxId = -1;
+          m.brep_faces.forEach((f, k) => {
+            for (let t = f.first; t <= f.last && t < nTri; t++) fid.fill(faceBase + k, t * 3, t * 3 + 3);
+            maxId = k;
+          });
+          g.setAttribute('faceId', new THREE.BufferAttribute(fid, 1));
+          faceBase += maxId + 1;
+        }
         const color = m.color ? new THREE.Color(m.color[0], m.color[1], m.color[2]) : new THREE.Color(0x9aa4b0);
         group.add(new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color, metalness: 0.3, roughness: 0.55, side: THREE.DoubleSide })));
       }
@@ -71,11 +84,13 @@ export function flatten(object) {
   object.traverse(o => {
     if (!o.isMesh || !o.geometry?.attributes?.position) return;
     let g = o.geometry.index ? o.geometry.toNonIndexed() : o.geometry.clone();
-    for (const k of Object.keys(g.attributes)) if (k !== 'position') g.deleteAttribute(k);
+    for (const k of Object.keys(g.attributes)) if (k !== 'position' && k !== 'faceId') g.deleteAttribute(k);
     g.applyMatrix4(o.matrixWorld);
     parts.push(g);
   });
   if (!parts.length) throw new Error('No mesh data found in file');
+  // keep B-rep face ids only when every part has them (mergeGeometries needs matching attributes)
+  if (!parts.every(g => g.attributes.faceId)) for (const g of parts) g.deleteAttribute('faceId');
   const merged = parts.length === 1 ? parts[0] : mergeGeometries(parts, false);
   merged.computeVertexNormals();
   return merged;
