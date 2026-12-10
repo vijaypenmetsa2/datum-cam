@@ -6,10 +6,16 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
 import { toolProfile } from './cam/field.js';
 import { holderGeom } from './tools.js';
 import { applyPose, envelopeOf } from './machinemodel.js';
+
+// Display-mesh / fat-line edge modules are optional: if they fail to load or build, setPart falls back to EdgesGeometry lines.
+let cadMesh = null, cadEdges = null;
+const viewers = new Set();
+Promise.all([import('./display/cadmesh.js').then(m => { cadMesh = m; }), import('./display/edges.js').then(m => { cadEdges = m; })])
+  .then(() => { for (const v of viewers) v.upgradePart(); }).catch(() => {});
+const EDGE_LIGHT = 0x1b1d21, EDGE_DARK = 0x0b0c0e;
 
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
 
@@ -23,45 +29,15 @@ const AlphaShader = premultiply => ({
       gl_FragColor = c; }`,
 });
 
-// Thin dark outlines where depth or surface normal jumps. Needs GTAOPass's depth + view-space normal buffers (meshes only).
-const OutlineShader = {
-  uniforms: { tDiffuse: { value: null }, tDepth: { value: null }, tNormal: { value: null }, texel: { value: new THREE.Vector2(1, 1) }, near: { value: 0.5 }, far: { value: 200000 }, strength: { value: 0.75 } },
-  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
-  fragmentShader: `
-    uniform sampler2D tDiffuse, tDepth, tNormal; uniform vec2 texel; uniform float near, far, strength; varying vec2 vUv;
-    float lin(vec2 uv){ float z = texture2D(tDepth, uv).x * 2.0 - 1.0; return 2.0 * near * far / (far + near - z * (far - near)); }
-    void main(){
-      vec4 c = texture2D(tDiffuse, vUv);
-      // 8 neighbours at 1.5 px: a heightfield's smoothed edge normals turn over ~3 cells, so a 1 px
-      // cross alone catches the crease only in places and the outline looks dotted
-      vec2 o[8]; o[0] = vec2(1.0, 0.0); o[1] = vec2(-1.0, 0.0); o[2] = vec2(0.0, 1.0); o[3] = vec2(0.0, -1.0);
-      o[4] = vec2(0.7071, 0.7071); o[5] = vec2(-0.7071, 0.7071); o[6] = vec2(0.7071, -0.7071); o[7] = vec2(-0.7071, -0.7071);
-      float d0 = lin(vUv); vec3 n0 = texture2D(tNormal, vUv).xyz * 2.0 - 1.0;
-      float e = 0.0;
-      // two rings (1 px and 2 px) so a crease thinner than a pixel is always caught: one ring alone
-      // misses it in places and the edge line looks dashed
-      for (int i = 0; i < 16; i++) {
-        vec2 uv = vUv + o[i - (i / 8) * 8] * texel * (i < 8 ? 1.0 : 2.0);
-        float d = lin(uv); vec3 n = texture2D(tNormal, uv).xyz * 2.0 - 1.0;
-        // depth jump relative to distance, tolerant of surfaces seen at grazing angles
-        float slope = abs(dot(n0, vec3(o[i - (i / 8) * 8], 0.0)));
-        float dj = abs(d - d0) / (d0 * (0.006 + 0.03 * slope));
-        e = max(e, smoothstep(1.0, 2.0, dj));
-        e = max(e, smoothstep(0.35, 0.7, 1.0 - dot(n0, n)));
-      }
-      c.rgb *= 1.0 - strength * e;
-      gl_FragColor = c;
-    }`
-};
-
 const COLORS = { rapid: 0xff5b5b, cut: 0x3d9bff, plunge: 0xffb02e, ramp: 0x3ddc84 };
 
 export class Viewer {
   constructor(el) {
     this.el = el;
+    viewers.add(this);
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMapping = THREE.NeutralToneMapping;
     this.renderer.toneMappingExposure = 1;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.localClippingEnabled = true;
@@ -79,12 +55,13 @@ export class Viewer {
     // soft studio reflections + low ambient; key/fill lights ride on the camera so shading is the same from every angle
     this.scene.environment = new THREE.PMREMGenerator(this.renderer).fromScene(new RoomEnvironment(), 0.04).texture;
     this.scene.environmentIntensity = 0.4;
-    this.scene.add(new THREE.HemisphereLight(0xdfe8ff, 0x30343a, 0.35));
+    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x7d8592, 0.4));
     this.scene.add(this.camera);
     const rig = (color, intensity, x, y, z) => { const l = new THREE.DirectionalLight(color, intensity); l.position.set(x, y, z); const t = new THREE.Object3D(); t.position.set(0, 0, -1); this.camera.add(l, t); l.target = t; return l; };
-    rig(0xffffff, 1.9, -1, 1.4, 1.2);   // key: upper-left of the view
-    rig(0xbcd4ff, 0.55, 1.5, -0.4, 0.8); // fill: right
+    rig(0xffffff, 1.5, -1, 1.4, 1.2);   // key: upper-left of the view
+    rig(0xdfe8f5, 0.3, 1.5, -0.4, 0.8); // fill: right
 
+    this.edgeGroups = new Set();
     this.world = new THREE.Group(); this.scene.add(this.world);
     this.machineGroup = new THREE.Group(); this.world.add(this.machineGroup);
     this.machineContent = new THREE.Group(); this.machineGroup.add(this.machineContent);
@@ -109,7 +86,7 @@ export class Viewer {
     loop();
   }
 
-  // AO + outline + tone-mapped output. Falls back to a plain render if the composer can't be built.
+  // AO + tone-mapped output (edges are geometry, drawn in the scene). Falls back to a plain render if the composer can't be built.
   buildComposer() {
     try {
       const pr = this.renderer.getPixelRatio();
@@ -117,7 +94,7 @@ export class Viewer {
       const comp = new EffectComposer(this.renderer, target);
       comp.setPixelRatio(pr);
       const gtao = new GTAOPass(this.scene, this.camera, 1, 1);
-      gtao.blendIntensity = 0.6;
+      gtao.blendIntensity = 0.35;
       gtao.output = GTAOPass.OUTPUT.Default;
       gtao.updateGtaoMaterial({ radius: 5, distanceExponent: 1.5, thickness: 2, scale: 1, samples: 12, distanceFallOff: 1, screenSpaceRadius: false });
       // meshes only in the G-buffer: lines/points are skipped by GTAOPass; also skip see-through helper volumes (stock fill, envelope, fixtures)
@@ -126,16 +103,13 @@ export class Viewer {
         baseHide();
         this.scene.traverse(o => { if (o.isMesh && o.visible && o.material && o.material.transparent && o.material.depthWrite === false) { o.visible = false; gtao._visibilityCache.push(o); } });
       };
-      const outline = new ShaderPass(OutlineShader);
-      outline.uniforms.tDepth.value = gtao.depthTexture; outline.uniforms.tNormal.value = gtao.normalTexture;
-      const fxaa = new ShaderPass(FXAAShader);
       comp.addPass(new RenderPass(this.scene, this.camera));
       // The canvas is see-through (the CSS viewport background shows behind it), so its colours are
       // premultiplied by alpha. Tone mapping + sRGB must run on straight colours, otherwise faint
       // see-through helpers (envelope box, stock fill) come out as bright blue sheets.
       const unpremul = new ShaderPass(AlphaShader(false)), premul = new ShaderPass(AlphaShader(true));
-      comp.addPass(gtao); comp.addPass(outline); comp.addPass(unpremul); comp.addPass(new OutputPass()); comp.addPass(premul); comp.addPass(fxaa);
-      Object.assign(this, { composer: comp, gtaoPass: gtao, outlinePass: outline, fxaaPass: fxaa });
+      comp.addPass(gtao); comp.addPass(unpremul); comp.addPass(new OutputPass()); comp.addPass(premul);
+      Object.assign(this, { composer: comp, gtaoPass: gtao });
     } catch (err) { console.warn('post-processing unavailable', err); this.composer = null; }
   }
   // Drag helper: hitTest(ray) decides whether a left press grabs something; while dragging, the pointer is projected
@@ -187,7 +161,6 @@ export class Viewer {
       this.camera.updateMatrixWorld();
       const dist = this.camera.position.distanceTo(this.controls.target);
       this.gtaoPass.updateGtaoMaterial({ radius: Math.max(0.5, dist * 0.03) });
-      this.outlinePass.uniforms.near.value = this.camera.near; this.outlinePass.uniforms.far.value = this.camera.far;
       this.composer.render();
     } else this.renderer.render(this.scene, this.camera);
   }
@@ -198,11 +171,9 @@ export class Viewer {
     if (this.composer) {
       const pr = this.renderer.getPixelRatio();
       this.composer.setPixelRatio(pr); this.composer.setSize(w, h);
-      this.outlinePass.uniforms.texel.value.set(1 / (w * pr), 1 / (h * pr));
-      this.fxaaPass.material.uniforms.resolution.value.set(1 / (w * pr), 1 / (h * pr));
-      // GTAO re-binds its G-buffer textures on resize; refresh our references
-      this.outlinePass.uniforms.tDepth.value = this.gtaoPass.depthTexture; this.outlinePass.uniforms.tNormal.value = this.gtaoPass.normalTexture;
     }
+    const bw = this.renderer.domElement.width, bh = this.renderer.domElement.height;
+    for (const g of this.edgeGroups) this.setEdgeRes(g, bw, bh);
     this.renderer.domElement.style.width = w + 'px'; this.renderer.domElement.style.height = h + 'px';
     this.camera.aspect = w / h; this.camera.updateProjectionMatrix();
   }
@@ -214,7 +185,24 @@ export class Viewer {
     this.grid = this.makeGrid(400, 10);
     this.grid.position.z = z;
     this.scene.add(this.grid);
-    if (this.partEdges) this.partEdges.material.color.set(dark ? 0x121416 : 0x393d44);
+    for (const g of this.edgeGroups) this.colorEdges(g);
+    if (this.partMesh) this.partMesh.material.color.set(this.partColor());
+  }
+  partColor() { return this.dark === false ? 0xc5cad1 : 0xb4bac3; }
+  edgeColor() { return this.dark === false ? EDGE_LIGHT : EDGE_DARK; }
+  registerEdges(group) {
+    if (!group) return group;
+    this.edgeGroups.add(group); this.colorEdges(group);
+    this.setEdgeRes(group, this.renderer.domElement.width, this.renderer.domElement.height);
+    return group;
+  }
+  unregisterEdges(group) { if (group) { this.edgeGroups.delete(group); } }
+  setEdgeRes(g, w, h) { try { if (g.userData.fat && cadEdges) cadEdges.setEdgeResolution(g, w, h); } catch {} }
+  colorEdges(g) {
+    try {
+      if (g.userData.fat && cadEdges) cadEdges.setEdgeColor(g, this.edgeColor());
+      else if (g.material) g.material.color.set(this.edgeColor());
+    } catch {}
   }
 
   makeGrid(size, step) {
@@ -272,17 +260,32 @@ export class Viewer {
   }
 
   // ---------------- part & stock
+  // modules finished loading after the part was set: rebuild with the display mesh
+  upgradePart() { if (this._partGeo && this.partEdges && !this.partEdges.userData.fat) { const v = this.partMesh?.visible; this.setPart(this._partGeo); if (v === false) this.setPartVisible(false); } }
   setPart(geometry) {
+    this._partGeo = geometry;
     if (this.partMesh) { this.setupGroup.remove(this.partMesh); this.partMesh.geometry.dispose(); }
-    if (this.partEdges) this.setupGroup.remove(this.partEdges);
+    if (this.partEdges) {
+      this.setupGroup.remove(this.partEdges); this.unregisterEdges(this.partEdges);
+      if (this.partEdges.userData.fat) { try { cadEdges.disposeCadEdges(this.partEdges); } catch {} } else { this.partEdges.geometry?.dispose(); this.partEdges.material?.dispose(); }
+    }
     this.partMesh = null; this.partEdges = null;
     if (!geometry) return;
-    const mat = new THREE.MeshStandardMaterial({ color: 0xaab4c0, metalness: 0.3, roughness: 0.4, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
-    this.partMesh = new THREE.Mesh(geometry, mat);
+    const mat = new THREE.MeshStandardMaterial({ color: this.partColor(), metalness: 0.05, roughness: 0.5, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
+    let geo = geometry, edges = null;
+    try {
+      if (!cadMesh || !cadEdges) throw new Error('display modules unavailable');
+      const res = cadMesh.buildDisplayMesh(geometry);
+      edges = cadEdges.createCadEdges(res, { color: this.edgeColor(), width: 1.4, silhouetteWidth: 1.8 });
+      edges.userData.fat = true; geo = res.geometry;
+    } catch (err) {
+      if (cadMesh && cadEdges) console.warn('display mesh unavailable, using fallback edges', err);
+      geo = geometry; edges = null;
+    }
+    this.partMesh = new THREE.Mesh(geo, mat);
     this.setupGroup.add(this.partMesh);
-    const eg = new THREE.EdgesGeometry(geometry, 30);
-    this.partEdges = new THREE.LineSegments(eg, new THREE.LineBasicMaterial({ color: 0x1a1d22, transparent: true, opacity: 0.55 }));
-    this.setupGroup.add(this.partEdges);
+    if (!edges) edges = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 30), new THREE.LineBasicMaterial({ color: this.edgeColor() }));
+    this.partEdges = edges; this.setupGroup.add(edges); this.registerEdges(edges);
   }
   setPartVisible(v) { if (this.partMesh) this.partMesh.visible = v; if (this.partEdges) this.partEdges.visible = v; }
 

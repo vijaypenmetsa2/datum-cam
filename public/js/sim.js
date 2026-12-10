@@ -50,7 +50,7 @@ export class StockSim {
     // bounding sphere of the stock box, computed once (heights never leave the box)
     geo.boundingSphere = new THREE.Box3(new THREE.Vector3(stock.xmin, stock.ymin, stock.zmin), new THREE.Vector3(stock.xmax, stock.ymax, stock.zmax)).getBoundingSphere(new THREE.Sphere());
     // polygonOffset pushes the stock back a hair so toolpath lines lying on the surface draw cleanly
-    const mat = new THREE.MeshStandardMaterial({ vertexColors: true, alphaTest: 0.01, flatShading: false, metalness: 0.3, roughness: 0.4, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
+    const mat = new THREE.MeshStandardMaterial({ vertexColors: true, alphaTest: 0.01, flatShading: false, metalness: 0.05, roughness: 0.5, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
     this.mesh = new THREE.Mesh(geo, mat);
     this.bottom = this.makeBottom(geo, mat);
     this.makeWalls(mat);
