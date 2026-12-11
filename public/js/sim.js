@@ -57,7 +57,7 @@ export class StockSim {
     this.bottom = this.makeBottom(geo, mat);
     this.makeWalls(mat);
     this.group = new THREE.Group();
-    // crisp feature edges (wall rims/feet, outer top edges, corners), rebuilt from the heightfield and throttled
+    // crisp feature edges (wall rims, outer top edges, corners), rebuilt from the heightfield and throttled
     this.edges = new THREE.Group(); this.edges.name = 'simEdges'; this.edges.userData.fat = true;
     this.group.add(this.mesh, this.bottom, this.walls, this.edges);
     this.group.userData.edges = this.edges; // the viewer registers this for resolution / colour updates
@@ -338,7 +338,7 @@ export class StockSim {
     if (this._edgeTimer) { clearTimeout(this._edgeTimer); this._edgeTimer = null; }
     this._edgeT = performance.now(); this._edgeStale = false;
     const { stock, nx, ny, rx, ry } = this;
-    const seg = extractSimEdges(this.h, nx, ny, stock.xmin, stock.ymin, rx, ry, { zmin: stock.zmin, offX: this.dx, offY: this.dy });
+    const seg = extractSimEdges(this.h, nx, ny, stock.xmin, stock.ymin, rx, ry, { zmin: stock.zmin, zmax: stock.zmax, offX: this.dx, offY: this.dy });
     const old = this.edges.children[0];
     const grp = createCadEdges({ edges: seg });
     const mesh = grp.children[0];

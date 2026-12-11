@@ -36,13 +36,43 @@ function interior(a, z, b) {
   const e = extractSimEdges(h, nx, ny, 0, 0, d, d, { zmin: 0 });
   const b = { xmin: 0, xmax: 50, ymin: 0, ymax: 50 };
   const rim = interior(e, 10, b), foot = interior(e, 5, b);
+  assert.equal(foot.length, 0, 'no foot lines');
   const tot = ids => ids.reduce((s, i) => s + len(e, i), 0);
   // wall sits halfway between node rows: 20 + d = 20.25 long per side
   assert(Math.abs(tot(rim) - 4 * 20.25) < 0.01 * 81,  'rim length ' + tot(rim));
-  assert(Math.abs(tot(foot) - 4 * 20.25) < 0.01 * 81,  'foot length ' + tot(foot));
   // rim segments are axis aligned (straight sides) except the 4 one-cell corner chamfers
   assert(rim.filter(i => Math.abs(e[i] - e[i + 3]) > 1e-5 && Math.abs(e[i + 1] - e[i + 4]) > 1e-5).length === 4, 'only corner chamfers are diagonal');
-  ok('square pocket: 4 straight rim sides + feet, correct length');
+  ok('square pocket: 4 straight rim sides, no feet, correct length');
+}
+
+// ---- noisy / short / low walls are not drawn
+{
+  const nx = 201, ny = 201, d = 0.25, b = { xmin: 0, xmax: 50, ymin: 0, ymax: 50 };
+  const mk = (x1, x2, depth, noise) => {
+    const h = new Float32Array(nx * ny).fill(10); let sd = 7;
+    const rnd = () => ((sd = (sd * 16807) % 2147483647) / 2147483647);
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const x = i * d, y = j * d;
+      if (x >= x1 && x <= x2 && y >= x1 && y <= x2) h[j * nx + i] = 10 - depth;
+      else if (noise && x > x1 - 2 && x < x2 + 2 && y > x1 - 2 && y < x2 + 2) h[j * nx + i] = 10 - noise * rnd(); // ragged rim
+    }
+    return extractSimEdges(h, nx, ny, 0, 0, d, d, { zmin: 0 });
+  };
+  const wallSegs = e => { let c = 0; for (let i = 0; i < e.length; i += 6) { const xs = [e[i], e[i + 3]], ys = [e[i + 1], e[i + 4]]; if (xs.every(x => x > 1 && x < 49) && ys.every(y => y > 1 && y < 49)) c++; } return c; };
+  assert(wallSegs(mk(15, 35, 5, 0)) > 20, 'clean wall drawn');
+  assert.equal(wallSegs(mk(15, 35, 5, 1.5)), 0, 'ragged-rim wall gives no lines');
+  assert.equal(wallSegs(mk(15, 35, 0.5, 0)), 0, 'low (0.5 mm) wall gives no lines');
+  assert.equal(wallSegs(mk(20, 20.6, 5, 0)), 0, 'short chain (loop < 3 mm) dropped');
+  ok('noisy, low and short walls produce no lines');
+}
+
+// ---- boundary only where material exists
+{
+  const nx = 41, ny = 41, h = new Float32Array(nx * ny).fill(10);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < 20; i++) h[j * nx + i] = 0; // left half cut through
+  const e = extractSimEdges(h, nx, ny, 0, 0, 1, 1, { zmin: 0, zmax: 10 });
+  for (let i = 0; i < e.length; i += 6) for (const o of [0, 3]) assert(e[i + o] >= 19 - 1e-6, 'no outline over the through-cut area');
+  ok('outline only on remaining material');
 }
 
 // ---- round pocket cut with the real sim (sub-cell displaced wall vertices)
@@ -97,12 +127,12 @@ function roundPocket(R, res) {
   const nx = 41, ny = 41, h = new Float32Array(nx * ny).fill(10);
   for (let j = 10; j < 30; j++) for (let i = 10; i < 30; i++) h[j * nx + i] = 0;
   const e = extractSimEdges(h, nx, ny, 0, 0, 1, 1, { zmin: 0 });
-  assert(interior(e, 10, { xmin: 0, xmax: 40, ymin: 0, ymax: 40 }).length > 0 && interior(e, 0, { xmin: 0, xmax: 40, ymin: 0, ymax: 40 }).length > 0, 'rim at top, foot at zmin');
+  assert(interior(e, 10, { xmin: 0, xmax: 40, ymin: 0, ymax: 40 }).length > 0 && interior(e, 0, { xmin: 0, xmax: 40, ymin: 0, ymax: 40 }).length === 0, 'rim at top, no foot');
   const ss = roundPocket(5, 0.25);
   assert(ss.edges.children.length === 1 && ss.group.userData.edges === ss.edges, 'edge group on the sim group');
   const first = ss.edges.children[0];
   ss.segment([20, 20, 5], [20, 20, 5]); ss.sync(); ss.updateEdges();
   assert(ss.edges.children.length === 1 && ss.edges.children[0] !== first, 'edges replaced');
   ss.dispose();
-  ok('through-cut walls, StockSim edge group rebuilt');
+  ok('through-cut rim, StockSim edge group rebuilt');
 }
