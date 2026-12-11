@@ -1,0 +1,260 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check release notes exist (tag runs only)
+        if: env.IS_TAG == 'true'
+        run: |
+          $notes = "release-notes/$env:GITHUB_REF_NAME.md"
+          if (-not (Test-Path -LiteralPath $notes)) {
+            Write-Error "Missing release notes file '$notes'. Add it and re-push the tag."
+            exit 1
+          }
+          if ((Get-Item -LiteralPath $notes).Length -eq 0) {
+            Write-Error "Release notes file '$notes' is empty."
+            exit 1
+          }
+          Write-Host "Release notes found: $notes"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
+
+      - name: Check package.json version matches tag (tag runs only)
+        if: env.IS_TAG == 'true'
+        run: |
+          $tagVersion = $env:GITHUB_REF_NAME -replace '^v', ''
+          $pkgVersion = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          if ($pkgVersion -ne $tagVersion) {
+            Write-Error "Version mismatch: package.json is '$pkgVersion' but tag is '$env:GITHUB_REF_NAME'."
+            exit 1
+          }
+          Write-Host "Version OK: $pkgVersion"
+
+      - name: Build Windows artifacts
+        run: npm run dist
+
+      - name: Check build outputs
+        run: |
+          $ver = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Get-ChildItem dist | Format-Table Name, Length | Out-String | Write-Host
+          $missing = @()
+          foreach ($f in "dist/Datum-CAM-Setup-$ver.exe", "dist/Datum-CAM-$ver-portable.exe", "dist/win-unpacked/Datum CAM.exe") {
+            if (-not (Test-Path -LiteralPath $f)) { $missing += $f }
+          }
+          if ($missing.Count -gt 0) {
+            Write-Error "Expected build output missing: $($missing -join ', ')"
+            exit 1
+          }
+          Write-Host 'All expected build outputs exist.'
+
+      - name: Write test helpers
+        run: |
+          $helper = @'
+          # The app prefers port 47831 but falls back to a random free port if it is taken,
+          # so look up the ports the app processes are really listening on.
+          function Get-AppProcesses { @(Get-Process -Name 'Datum*' -ErrorAction SilentlyContinue) }
+
+          function Stop-AppProcesses {
+            foreach ($p in (Get-AppProcesses)) {
+              try { Stop-Process -Id $p.Id -Force -ErrorAction Stop } catch { }
+            }
+            for ($i = 0; $i -lt 20; $i++) {
+              if ((Get-AppProcesses).Count -eq 0) { return }
+              Start-Sleep -Milliseconds 500
+            }
+          }
+
+          function Get-AppPorts {
+            $ids = @(Get-AppProcesses | ForEach-Object { $_.Id })
+            $ports = @(47831)
+            if ($ids.Count -gt 0) {
+              $ports += @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+                Where-Object { $ids -contains $_.OwningProcess -and ($_.LocalAddress -in '127.0.0.1', '::1', '0.0.0.0', '::') } |
+                ForEach-Object { $_.LocalPort })
+            }
+            $ports | Select-Object -Unique
+          }
+
+          function Test-AppServer([int]$TimeoutSec = 30) {
+            $deadline = (Get-Date).AddSeconds($TimeoutSec)
+            do {
+              if ((Get-AppProcesses).Count -eq 0) { throw 'App process exited before the server answered.' }
+              foreach ($port in (Get-AppPorts)) {
+                try {
+                  $r = Invoke-WebRequest -Uri "http://127.0.0.1:$port/" -UseBasicParsing -TimeoutSec 5
+                  if ($r.StatusCode -eq 200) { Write-Host "Server answered HTTP 200 on port $port"; return }
+                } catch { }
+              }
+              Start-Sleep -Seconds 2
+            } while ((Get-Date) -lt $deadline)
+            throw "Server did not answer HTTP 200 within $TimeoutSec s."
+          }
+
+          function Assert-AppLaunches([string]$Exe, [int]$WaitSec = 20) {
+            Stop-AppProcesses
+            Write-Host "Launching: $Exe"
+            Start-Process -FilePath $Exe | Out-Null
+            Start-Sleep -Seconds $WaitSec
+            $procs = Get-AppProcesses
+            if ($procs.Count -eq 0) { throw "No process matching 'Datum*' is running $WaitSec s after launching '$Exe'." }
+            Write-Host ("Running: " + (($procs | ForEach-Object { "$($_.ProcessName)[$($_.Id)]" }) -join ', '))
+            Test-AppServer 30
+          }
+          '@
+          Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'helpers.ps1') -Value $helper -Encoding utf8
+
+      - name: Launch test (unpacked app)
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'helpers.ps1')
+          try {
+            Assert-AppLaunches (Resolve-Path 'dist/win-unpacked/Datum CAM.exe').Path
+          } catch {
+            Write-Error "Unpacked app launch test FAILED: $($_.Exception.Message)"
+            exit 1
+          } finally {
+            Stop-AppProcesses
+          }
+          Write-Host 'Unpacked app launch test passed.'
+
+      - name: Installer test (install, launch, uninstall)
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'helpers.ps1')
+          $setup = (Resolve-Path "dist/Datum-CAM-Setup-$env:VERSION.exe").Path
+          $programs = Join-Path $env:LOCALAPPDATA 'Programs'
+          try {
+            Stop-AppProcesses
+            Write-Host "Running silent installer: $setup"
+            $inst = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+            if ($inst.ExitCode -ne 0) { throw "Installer exited with code $($inst.ExitCode)." }
+
+            # The installer may auto-launch the app after finishing; stop it so we control the launch.
+            Start-Sleep -Seconds 10
+            Stop-AppProcesses
+
+            $exe = Get-ChildItem -Path $programs -Filter 'Datum CAM.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $exe) {
+              Get-ChildItem -Path $programs -ErrorAction SilentlyContinue | Out-String | Write-Host
+              throw "Installed 'Datum CAM.exe' not found under $programs."
+            }
+            $installDir = $exe.DirectoryName
+            Write-Host "Installed to: $installDir"
+
+            Assert-AppLaunches $exe.FullName
+            Stop-AppProcesses
+
+            $uninst = Get-ChildItem -Path $installDir -Filter 'Uninstall*.exe' -File | Select-Object -First 1
+            if (-not $uninst) { throw "Uninstaller not found in $installDir." }
+            Write-Host "Running silent uninstaller: $($uninst.Name)"
+            Start-Process -FilePath $uninst.FullName -ArgumentList '/S' -Wait | Out-Null
+
+            # The NSIS uninstaller re-launches itself from a temp copy, so poll for the result.
+            $deadline = (Get-Date).AddSeconds(90)
+            while ((Test-Path -LiteralPath $exe.FullName) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+            if (Test-Path -LiteralPath $exe.FullName) { throw "'$($exe.FullName)' still exists after uninstall." }
+            Write-Host 'Uninstall removed the app executable.'
+          } catch {
+            Write-Error "Installer test FAILED: $($_.Exception.Message)"
+            exit 1
+          } finally {
+            Stop-AppProcesses
+          }
+          Write-Host 'Installer test passed.'
+
+      - name: Portable test
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'helpers.ps1')
+          $portable = (Resolve-Path "dist/Datum-CAM-$env:VERSION-portable.exe").Path
+          try {
+            Stop-AppProcesses
+            Write-Host "Launching portable: $portable"
+            Start-Process -FilePath $portable | Out-Null
+            # The portable build self-extracts first, so allow up to 60 s.
+            $deadline = (Get-Date).AddSeconds(60)
+            $found = $false
+            while ((Get-Date) -lt $deadline) {
+              if ((Get-AppProcesses).Count -gt 0) { $found = $true; break }
+              Start-Sleep -Seconds 2
+            }
+            if (-not $found) { throw "No process matching 'Datum*' appeared within 60 s." }
+            # Make sure it stays up (not an immediate crash) and, ideally, serves HTTP.
+            Start-Sleep -Seconds 15
+            if ((Get-AppProcesses).Count -eq 0) { throw 'Portable app exited shortly after starting.' }
+            Write-Host ("Running: " + ((Get-AppProcesses | ForEach-Object { "$($_.ProcessName)[$($_.Id)]" }) -join ', '))
+            Test-AppServer 45
+          } catch {
+            Write-Error "Portable test FAILED: $($_.Exception.Message)"
+            exit 1
+          } finally {
+            Stop-AppProcesses
+          }
+          Write-Host 'Portable test passed.'
+
+      - name: Stop stray app processes
+        if: always()
+        run: |
+          Get-Process -Name 'Datum*' -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Host "Stopping stray process $($_.ProcessName) [$($_.Id)]"
+            Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+          }
+          exit 0
+
+      - name: Publish GitHub release (tag runs only)
+        if: env.IS_TAG == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $setup = "dist/Datum-CAM-Setup-$env:VERSION.exe"
+          $portable = "dist/Datum-CAM-$env:VERSION-portable.exe"
+          $notes = "release-notes/$env:TAG.md"
+          gh release view $env:TAG -R $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $env:TAG already exists; uploading assets with --clobber."
+            gh release upload $env:TAG $setup $portable -R $env:GITHUB_REPOSITORY --clobber
+          } else {
+            gh release create $env:TAG $setup $portable -R $env:GITHUB_REPOSITORY --title "Datum CAM $env:VERSION" --notes-file $notes --latest
+          }
+          if ($LASTEXITCODE -ne 0) { Write-Error 'gh release create/upload failed.'; exit 1 }
+
+          $names = @(gh release view $env:TAG -R $env:GITHUB_REPOSITORY --json assets --jq '.assets[].name')
+          Write-Host "Release assets: $($names -join ', ')"
+          foreach ($want in "Datum-CAM-Setup-$env:VERSION.exe", "Datum-CAM-$env:VERSION-portable.exe") {
+            if ($names -notcontains $want) { Write-Error "Release is missing asset '$want'."; exit 1 }
+          }
+          Write-Host 'Release published and both assets are attached.'
