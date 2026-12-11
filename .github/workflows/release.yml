@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -245,8 +247,10 @@ jobs:
           $notes = "release-notes/$env:TAG.md"
           gh release view $env:TAG -R $env:GITHUB_REPOSITORY *> $null
           if ($LASTEXITCODE -eq 0) {
-            Write-Host "Release $env:TAG already exists; uploading assets with --clobber."
+            Write-Host "Release $env:TAG already exists; uploading assets, then setting notes and marking it latest."
             gh release upload $env:TAG $setup $portable -R $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { Write-Error 'gh release upload failed.'; exit 1 }
+            gh release edit $env:TAG -R $env:GITHUB_REPOSITORY --title "Datum CAM $env:VERSION" --notes-file $notes --prerelease=false --draft=false --latest
           } else {
             gh release create $env:TAG $setup $portable -R $env:GITHUB_REPOSITORY --title "Datum CAM $env:VERSION" --notes-file $notes --latest
           }
