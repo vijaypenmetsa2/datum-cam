@@ -221,8 +221,13 @@ export class Viewer {
     const g = new THREE.Group();
     const mk = (dir, color) => {
       const arrow = new THREE.ArrowHelper(dir, new THREE.Vector3(), len, color, len * 0.22, len * 0.12);
-      arrow.line.material.depthTest = false; arrow.cone.material.depthTest = false;
-      arrow.renderOrder = 10; g.add(arrow);
+      // Transparent so these sort into the transparent pass (after opaque geometry) like the stock outline, which
+      // runs along the X axis at the origin; otherwise that translucent outline is drawn over the red X arrow.
+      for (const m of [arrow.line, arrow.cone]) {
+        m.material.depthTest = false; m.material.depthWrite = false; m.material.transparent = true;
+        m.renderOrder = 10;
+      }
+      g.add(arrow);
     };
     mk(new THREE.Vector3(1, 0, 0), 0xff4d4d); mk(new THREE.Vector3(0, 1, 0), 0x4dff7a); mk(new THREE.Vector3(0, 0, 1), 0x4d8dff);
     return g;
@@ -312,7 +317,7 @@ export class Viewer {
     this.wcs.position.set(p[0], p[1], p[2]);
     if (!this.wcsDot) {
       this.wcsDot = new THREE.Mesh(new THREE.SphereGeometry(1.6, 20, 14), new THREE.MeshBasicMaterial({ color: 0xffd60a, depthTest: false }));
-      this.wcsDot.renderOrder = 12; this.wcs.add(this.wcsDot);
+      this.wcsDot.material.transparent = true; this.wcsDot.renderOrder = 12; this.wcs.add(this.wcsDot);
     }
   }
 
