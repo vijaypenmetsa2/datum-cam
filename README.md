@@ -96,6 +96,12 @@ The sun/moon button switches between light and dark appearance.
 - **Stock comparison:** after a simulation, **Compare** colours the stock by how much material is left or over-cut. It comes with a colour legend and an **Add finishing passes** button.
 - **Corner reliefs:** 2D Contour and 2D Pocket can add dogbone or T-bone cuts, so square parts fit into milled pockets.
 
+## CAD-style display (v2.2)
+
+- Parts are shown like in a CAD program: smooth round walls, sharp flat faces, and crisp black edges where faces meet. Outlines follow curved sides, and hidden edges stay hidden.
+- STEP and IGES parts use their real CAD face edges.
+- The simulation shows the stock in light satin grey, with clean lines along cut walls, holes and stock edges.
+
 ## Shop-floor helpers
 
 - **Real stock thickness:** type the measured board thickness and every operation updates.
