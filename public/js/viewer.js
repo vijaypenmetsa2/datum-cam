@@ -54,12 +54,12 @@ export class Viewer {
 
     // soft studio reflections + low ambient; key/fill lights ride on the camera so shading is the same from every angle
     this.scene.environment = new THREE.PMREMGenerator(this.renderer).fromScene(new RoomEnvironment(), 0.04).texture;
-    this.scene.environmentIntensity = 0.4;
-    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x7d8592, 0.4));
+    this.scene.environmentIntensity = 0.3;
+    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x6f7783, 0.35));
     this.scene.add(this.camera);
     const rig = (color, intensity, x, y, z) => { const l = new THREE.DirectionalLight(color, intensity); l.position.set(x, y, z); const t = new THREE.Object3D(); t.position.set(0, 0, -1); this.camera.add(l, t); l.target = t; return l; };
-    rig(0xffffff, 1.5, -1, 1.4, 1.2);   // key: upper-left of the view
-    rig(0xdfe8f5, 0.3, 1.5, -0.4, 0.8); // fill: right
+    rig(0xffffff, 2.3, -1.6, 0.9, 0.9);   // key: upper-left of the view
+    rig(0xdfe8f5, 0.12, 1.5, -0.6, 0.5); // fill: right
 
     this.edgeGroups = new Set();
     this.world = new THREE.Group(); this.scene.add(this.world);
@@ -174,6 +174,7 @@ export class Viewer {
     }
     const bw = this.renderer.domElement.width, bh = this.renderer.domElement.height;
     for (const g of this.edgeGroups) this.setEdgeRes(g, bw, bh);
+    this._edgeBuf = [bw, bh];
     this.renderer.domElement.style.width = w + 'px'; this.renderer.domElement.style.height = h + 'px';
     this.camera.aspect = w / h; this.camera.updateProjectionMatrix();
   }
@@ -188,7 +189,7 @@ export class Viewer {
     for (const g of this.edgeGroups) this.colorEdges(g);
     if (this.partMesh) this.partMesh.material.color.set(this.partColor());
   }
-  partColor() { return this.dark === false ? 0xc5cad1 : 0xb4bac3; }
+  partColor() { return this.dark === false ? 0xd6dadf : 0xc4c9d0; }
   edgeColor() { return this.dark === false ? EDGE_LIGHT : EDGE_DARK; }
   registerEdges(group) {
     if (!group) return group;
@@ -197,7 +198,9 @@ export class Viewer {
     return group;
   }
   unregisterEdges(group) { if (group) { this.edgeGroups.delete(group); } }
-  setEdgeRes(g, w, h) { try { if (g.userData.fat && cadEdges) cadEdges.setEdgeResolution(g, w, h); } catch {} }
+  // LineSegments2.onBeforeRender overwrites material.resolution with renderer.getViewport() (CSS px, even when rendering into
+  // the composer target), so line widths must stay in CSS px: pass the CSS size and pixelRatio 1 (device px scale automatically).
+  setEdgeRes(g, w, h) { try { const pr = this.renderer.getPixelRatio(); if (g.userData.fat && cadEdges) cadEdges.setEdgeResolution(g, w / pr, h / pr, 1); } catch {} }
   colorEdges(g) {
     try {
       if (g.userData.fat && cadEdges) cadEdges.setEdgeColor(g, this.edgeColor());
@@ -251,10 +254,9 @@ export class Viewer {
     const size = new THREE.Vector3(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
     const geo = new THREE.BoxGeometry(size.x, size.y, size.z);
     const g = new THREE.Group();
-    const fill = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: 0x3d9bff, transparent: true, opacity: 0.06, depthWrite: false }));
     const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineDashedMaterial({ color: 0x5fb0ff, dashSize: 6, gapSize: 4 }));
     edges.computeLineDistances();
-    g.add(fill, edges);
+    g.add(edges);
     g.position.set((min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2);
     this.envelope = g; this.machineGroup.add(g);
   }
@@ -278,9 +280,11 @@ export class Viewer {
       const res = cadMesh.buildDisplayMesh(geometry);
       edges = cadEdges.createCadEdges(res, { color: this.edgeColor(), width: 1.4, silhouetteWidth: 1.8 });
       edges.userData.fat = true; geo = res.geometry;
+      if (!Viewer._logged) { Viewer._logged = 1; console.info('[display] cad edges: fat'); }
     } catch (err) {
       if (cadMesh && cadEdges) console.warn('display mesh unavailable, using fallback edges', err);
       geo = geometry; edges = null;
+      if (!Viewer._logged) { Viewer._logged = 1; console.info('[display] cad edges: fallback'); }
     }
     this.partMesh = new THREE.Mesh(geo, mat);
     this.setupGroup.add(this.partMesh);
@@ -296,8 +300,8 @@ export class Viewer {
     const s = [box.xmax - box.xmin, box.ymax - box.ymin, box.zmax - box.zmin];
     const geo = new THREE.BoxGeometry(...s);
     const g = new THREE.Group();
-    g.add(new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: 0xffa34d, transparent: true, opacity: 0.07, depthWrite: false })));
-    g.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: 0xffa34d, transparent: true, opacity: 0.8 })));
+    // outline only: a translucent fill would tint the part seen through it
+    g.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: 0xffa34d, transparent: true, opacity: 0.85 })));
     g.position.set((box.xmin + box.xmax) / 2, (box.ymin + box.ymax) / 2, (box.zmin + box.zmax) / 2);
     this.stockObj = g; this.setupGroup.add(g);
     // grid follows stock bottom
@@ -399,9 +403,9 @@ export class Viewer {
 
   // ---------------- simulation stock mesh
   setSimMesh(mesh) {
-    if (this.simMesh) this.setupGroup.remove(this.simMesh);
+    if (this.simMesh) { this.setupGroup.remove(this.simMesh); this.unregisterEdges(this.simMesh.userData.edges); }
     this.simMesh = mesh;
-    if (mesh) this.setupGroup.add(mesh);
+    if (mesh) { this.setupGroup.add(mesh); this.registerEdges(mesh.userData.edges); }
   }
 
   // ---------------- camera

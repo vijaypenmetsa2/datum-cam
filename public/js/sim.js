@@ -1,13 +1,15 @@
 // Material-removal simulation on a stock heightfield, rendered as a displaced plane.
 import * as THREE from 'three';
 import { toolProfile } from './cam/field.js';
+import { createCadEdges } from './display/edges.js';
+import { extractSimEdges } from './display/simedges.js';
 
 // vertex colours are a linear attribute: convert the sRGB design colours once
 const lin = (r, g, b) => new THREE.Color().setRGB(r, g, b, THREE.SRGBColorSpace);
-const STOCK_LIN = lin(0.78, 0.6, 0.38);   // untouched tan stock
+const STOCK_LIN = lin(0.78, 0.80, 0.83);   // untouched stock: light neutral satin, close to the part colour (#c5cad1)
 const GOUGE_LIN = lin(1, 0.15, 0.15);
-const CUT_TOP = lin(0.604, 0.639, 0.678);  // machined aluminium #9aa3ad
-const CUT_DEEP = lin(0.42, 0.45, 0.49);    // darker with depth
+const CUT_TOP = lin(0.76, 0.78, 0.81);     // machined surface: the same stock colour, a hair darker
+const CUT_DEEP = lin(0.70, 0.72, 0.76);   // and very subtly darker with depth
 const LEFT_LIN = lin(0.851, 0.643, 0.255); // leftover material #d9a441
 const LEFT_MIX = 0.6;
 const CMP_OVER = lin(0.878, 0.255, 0.227);   // #e0413a over-cut
@@ -55,7 +57,11 @@ export class StockSim {
     this.bottom = this.makeBottom(geo, mat);
     this.makeWalls(mat);
     this.group = new THREE.Group();
-    this.group.add(this.mesh, this.bottom, this.walls);
+    // crisp feature edges (wall rims/feet, outer top edges, corners), rebuilt from the heightfield and throttled
+    this.edges = new THREE.Group(); this.edges.name = 'simEdges'; this.edges.userData.fat = true;
+    this.group.add(this.mesh, this.bottom, this.walls, this.edges);
+    this.group.userData.edges = this.edges; // the viewer registers this for resolution / colour updates
+    this.edgeInterval = 400; this._edgeT = -1e9; this._edgeStale = false; this._edgeTimer = null;
     this.dirty = true; this.dirtyRect = null;
     this.markAllDirty();
     this.sync();
@@ -313,6 +319,43 @@ export class StockSim {
     }
     if (wallTouched) for (const a of [this.wpos, this.wcolors]) { a.clearUpdateRanges(); a.needsUpdate = true; }
     this.dirty = false; this.dirtyRect = null;
+    this._edgesChanged();
+  }
+
+  // heights changed: rebuild the edge lines now if the last rebuild is old enough, else once the interval has passed
+  _edgesChanged() {
+    this._edgeStale = true;
+    if (this._edgeTimer) return;
+    const wait = this.edgeInterval - (performance.now() - this._edgeT);
+    if (wait <= 0) this.updateEdges();
+    else {
+      this._edgeTimer = setTimeout(() => { this._edgeTimer = null; this.updateEdges(); }, wait + 5);
+      if (this._edgeTimer.unref) this._edgeTimer.unref();
+    }
+  }
+
+  updateEdges() {
+    if (this._edgeTimer) { clearTimeout(this._edgeTimer); this._edgeTimer = null; }
+    this._edgeT = performance.now(); this._edgeStale = false;
+    const { stock, nx, ny, rx, ry } = this;
+    const seg = extractSimEdges(this.h, nx, ny, stock.xmin, stock.ymin, rx, ry, { zmin: stock.zmin, offX: this.dx, offY: this.dy });
+    const old = this.edges.children[0];
+    const grp = createCadEdges({ edges: seg });
+    const mesh = grp.children[0];
+    if (mesh) {
+      if (old) { // keep the viewer-managed resolution / width / colour
+        const m = mesh.material, o = old.material;
+        m.resolution.copy(o.resolution); m.linewidth = o.linewidth; m.color.copy(o.color);
+      }
+      this.edges.add(mesh);
+    }
+    if (old) { this.edges.remove(old); old.geometry.dispose(); old.material.dispose(); }
+    return seg.length / 6;
+  }
+
+  dispose() {
+    if (this._edgeTimer) clearTimeout(this._edgeTimer);
+    this._edgeTimer = null;
   }
 }
 
