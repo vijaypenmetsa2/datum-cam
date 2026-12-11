@@ -43,7 +43,8 @@
       "!README.md",
       "!**/*.map",
       "!release-notes/**",
-      "!.github/**"
+      "!.github/**",
+      "!HANDOFF.md"
     ],
     "win": {
       "target": [
