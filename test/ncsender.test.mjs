@@ -84,6 +84,9 @@ assert.equal(bad.status, 400); assert.equal((await bad.json()).ok, false);
 const down = await get('/status?host=127.0.0.1&port=1');
 assert.equal(down.ok, false); assert.match(down.error, /isn't answering at 127\.0\.0\.1:1/);
 
-f1.s.close(); f2.s.close();
+for (const s of [f1.s, f2.s]) { s.closeAllConnections(); await new Promise(r => s.close(r)); }
 console.log('ncsender tests passed');
-process.exit(0);
+// The app server handle isn't exposed by startServer(), so exit explicitly, but only after
+// pending socket closes have finished (avoids a libuv assert on Windows).
+process.exitCode = 0;
+setTimeout(() => process.exit(0), 100);

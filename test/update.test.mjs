@@ -73,9 +73,13 @@ assert.match((await ap.text()), /"type":"error"/);
 release = null; // API returns 500
 d = await check();
 assert.equal(d.available, false); assert.ok(d.error);
-fake.close(); // unreachable
+fake.closeAllConnections();
+await new Promise(r => fake.close(r)); // unreachable
 d = await check();
 assert.equal(d.available, false); assert.ok(d.error);
 
 console.log('update tests passed');
-process.exit(0);
+// The app server handle isn't exposed by startServer(), so exit explicitly, but only after
+// pending socket closes have finished (avoids a libuv assert on Windows).
+process.exitCode = 0;
+setTimeout(() => process.exit(0), 100);
