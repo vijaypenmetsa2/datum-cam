@@ -6,6 +6,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { DEFAULT_TOOLS, TOOL_TYPES, MATERIALS, RIGIDITY, calcFeeds, clampFeeds, toolLabel, holderGeom, DEFAULT_HOLDER } from './tools.js';
 import { POSTS, postProcess, estimateTime, bounds as moveBounds } from './post.js';
 import { StockSim, Timeline, COMPARE_LEGEND } from './sim.js';
+import { initCliPrompt, updateCliPrompt } from './cliprompt.js';
 import { aiStatus, askAI, streamAI, machinePrompt, machineDescribePrompt, machinePhotoPrompt, planPrompt, chatPrompt, fixPrompt } from './ai.js';
 import { buildHeightmap, sample, NEG } from './cam/field.js';
 import { icon } from './icons.js';
@@ -2644,6 +2645,7 @@ async function checkAI() {
       d.className = 'dot ' + (v?.installed && !v.error ? 'ok' : 'bad');
       d.parentElement.title = v?.installed ? `${v.version || ''} — uses your ${k === 'claude' ? 'Claude' : 'ChatGPT'} subscription login` : `${k} CLI not found — install it and sign in`;
     }
+    updateCliPrompt(s);
   } catch { /* server offline */ }
 }
 
@@ -2926,9 +2928,11 @@ function openSettings(section) {
         <p class="muted-p" style="margin-top:8px">One file with every project and part — use it as a backup or to move to another PC.</p></section>
 
       <section id="sec-Keyboard"><h5>KEYBOARD SHORTCUTS</h5>${SHORTCUTS.map(([k, d]) => `<div class="stat"><span>${esc(d)}</span><kbd>${esc(k)}</kbd></div>`).join('')}</section>
+      <p class="set-version" id="setVersion">Datum CAM</p>
       </div></div>`,
     foot: '<button class="primary" id="setDone">Done</button>',
   });
+  fetch('/api/version').then(r => r.json()).then(v => { const el = dlg.querySelector('#setVersion'); if (el && v.version) el.textContent = 'Datum CAM ' + v.version; }).catch(() => {});
   const save = () => { persistSoon(); updateTotals(); renderTree(); };
   dlg.querySelectorAll('[data-sec]').forEach(a => a.onclick = () => dlg.querySelector(`[id="sec-${a.dataset.sec}"]`).scrollIntoView({ behavior: 'smooth' }));
   dlg.querySelectorAll('[data-s]').forEach(el => el.onchange = () => {
@@ -3730,6 +3734,7 @@ if (!state.tools.some(t => t.type === 'tap')) {
 applyTheme();
 setProvider(state.provider);
 loadModels();
+initCliPrompt({ onRefresh: checkAI });
 checkAI();
 ncPoll();
 initUpdater();

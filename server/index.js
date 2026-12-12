@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { ask, status, extractJson, usage } from './ai.js';
+import { ask, status, extractJson, usage, findClaude, findCodex } from './ai.js';
+import { startInstall, installState, startSignin } from './cliinstall.js';
 import ncsender from './ncsender.js';
 import { updateRouter } from './update.js';
 
@@ -34,6 +35,19 @@ app.use('/vendor/occt', express.static(path.join(root, 'node_modules', 'occt-imp
 
 app.get('/api/ai/status', async (_req, res) => {
   try { res.json(await status()); } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/version', (_req, res) => res.json({ version: pkgVersion }));
+
+app.post('/api/ai/install', (req, res) => {
+  const r = startInstall(req.body?.provider);
+  res.status(r.status).json(r.body);
+});
+app.get('/api/ai/install/state', (req, res) => res.json(installState(String(req.query.provider || ''))));
+app.post('/api/ai/signin', (req, res) => {
+  const provider = req.body?.provider;
+  const r = startSignin(provider, provider === 'codex' ? findCodex() : provider === 'claude' ? findClaude() : null);
+  res.status(r.status).json(r.body);
 });
 
 // Subscription usage meters for the top bar. ?refresh=1 forces a fresh reading.

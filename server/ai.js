@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { statusOverride } from './cliinstall.js';
 
 const isWin = process.platform === 'win32';
 const exe = isWin ? '.exe' : '';
@@ -205,6 +206,8 @@ export async function ask({ provider = 'claude', prompt, images = [], model }, o
 export async function status() {
   const result = {};
   for (const [name, finder, args] of [['claude', findClaude, ['--version']], ['codex', findCodex, ['--version']]]) {
+    const ov = statusOverride(name);
+    if (ov) { result[name] = ov; continue; }
     const p = finder();
     if (!p) { result[name] = { installed: false }; continue; }
     try {

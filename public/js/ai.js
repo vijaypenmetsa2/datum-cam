@@ -192,3 +192,15 @@ JSON format:
               {"action":"delete","id":"${op.id}"} ]}
 If you add a tool and want the operation to use it, set "toolId" to the new tool's id (e.g. "N1").`;
 }
+
+// ---- installing / signing in to the AI command-line tools ----
+const postJSON = async (url, body) => {
+  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  return r.json();
+};
+export const installCli = provider => postJSON('/api/ai/install', { provider });
+export async function installState(provider) {
+  const r = await fetch('/api/ai/install/state?provider=' + encodeURIComponent(provider));
+  return r.json();
+}
+export const signinCli = provider => postJSON('/api/ai/signin', { provider });

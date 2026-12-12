@@ -1,10 +1,10 @@
 {
   "name": "datum-cam",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "AI-assisted CAM for CNC machines using Claude / ChatGPT subscriptions via their CLIs",
   "main": "electron/main.js",
   "scripts": {
-    "test": "node scripts/make-sample.mjs && node test/engine.test.mjs && node test/post.test.mjs && node test/gouge.test.mjs && node test/link.test.mjs && node test/lead.test.mjs && node test/slice.test.mjs && node test/merge-spring.test.mjs && node test/ncsender.test.mjs && node test/adaptive.test.mjs && node test/order.test.mjs && node test/machinemodel.test.mjs && node test/update.test.mjs && node test/finish.test.mjs && node test/leftover.test.mjs && node test/pattern.test.mjs && node test/stickout.test.mjs && node test/templates.test.mjs && node test/dogbone.test.mjs && node test/tap.test.mjs && node test/cadmesh.test.mjs && node test/simedges.test.mjs",
+    "test": "node scripts/make-sample.mjs && node test/engine.test.mjs && node test/post.test.mjs && node test/gouge.test.mjs && node test/link.test.mjs && node test/lead.test.mjs && node test/slice.test.mjs && node test/merge-spring.test.mjs && node test/ncsender.test.mjs && node test/adaptive.test.mjs && node test/order.test.mjs && node test/machinemodel.test.mjs && node test/update.test.mjs && node test/finish.test.mjs && node test/leftover.test.mjs && node test/pattern.test.mjs && node test/stickout.test.mjs && node test/templates.test.mjs && node test/dogbone.test.mjs && node test/tap.test.mjs && node test/cadmesh.test.mjs && node test/simedges.test.mjs && node test/cliinstall.test.mjs",
     "start": "node server/index.js",
     "postinstall": "node scripts/make-sample.mjs && node scripts/make-sample-machine.mjs",
     "samples": "node scripts/make-sample.mjs && node scripts/make-sample-machine.mjs",
