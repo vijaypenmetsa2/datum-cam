@@ -4,7 +4,7 @@
 // No API keys are used. API-key env vars are removed from the child environment
 // so the CLIs can never silently fall back to pay-per-token API billing.
 
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -30,9 +30,59 @@ function whichSync(name) {
   return null;
 }
 
+// Pure: current PATH first, then any dirs from `extra` that are not already there.
+export function mergePath(current, extra, { platform = process.platform } = {}) {
+  const delim = platform === 'win32' ? ';' : ':';
+  const norm = d => (platform === 'win32' ? d.toLowerCase().replace(/[\\/]+$/, '') : d);
+  const out = [], seen = new Set();
+  for (const d of [...String(current || '').split(delim), ...String(extra || '').split(delim)]) {
+    const t = d.trim();
+    if (!t) continue;
+    const k = norm(t);
+    if (seen.has(k)) continue;
+    seen.add(k); out.push(t);
+  }
+  return out.join(delim);
+}
+
+function regPath(key) {
+  try {
+    const out = execFileSync('reg', ['query', key, '/v', 'Path'], { encoding: 'utf8', windowsHide: true, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const m = /^\s*Path\s+REG_(?:EXPAND_)?SZ\s+(.*)$/im.exec(out);
+    if (!m) return '';
+    return m[1].trim().replace(/%([^%]+)%/g, (all, v) => {
+      const k = Object.keys(process.env).find(x => x.toLowerCase() === v.toLowerCase());
+      return k ? process.env[k] : all;
+    });
+  } catch { return ''; }
+}
+
+let lastPathRefresh = 0;
+// A running process keeps the PATH it started with; installers edit the registry PATH. Pull in new dirs.
+export function refreshPathFromRegistry({ force = false } = {}) {
+  if (process.platform !== 'win32') return false;
+  const now = Date.now();
+  if (!force && now - lastPathRefresh < 5000) return false;
+  lastPathRefresh = now;
+  try {
+    const extra = [regPath('HKCU\\Environment'), regPath('HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment')].filter(Boolean).join(';');
+    if (!extra) return false;
+    const key = Object.keys(process.env).find(k => k.toLowerCase() === 'path') || 'PATH';
+    const merged = mergePath(process.env[key], extra, { platform: 'win32' });
+    if (merged === process.env[key]) return false;
+    process.env[key] = merged;
+    return true;
+  } catch { return false; }
+}
+
+function lookup(name, envVar, extras) {
+  const find = () => process.env[envVar] || whichSync(name) || firstExisting(extras());
+  return find() || (refreshPathFromRegistry() ? find() : null);
+}
+
 export function findClaude() {
   const home = os.homedir();
-  return process.env.CLAUDE_CLI_PATH || whichSync('claude') || firstExisting([
+  return lookup('claude', 'CLAUDE_CLI_PATH', () => [
     path.join(home, '.local', 'bin', 'claude' + exe),
     path.join(home, '.claude', 'local', 'claude' + exe),
     path.join(process.env.APPDATA || '', 'npm', 'claude.cmd'),
@@ -41,7 +91,7 @@ export function findClaude() {
 
 export function findCodex() {
   const home = os.homedir();
-  return process.env.CODEX_CLI_PATH || whichSync('codex') || firstExisting([
+  return lookup('codex', 'CODEX_CLI_PATH', () => [
     path.join(process.env.LOCALAPPDATA || '', 'Programs', 'OpenAI', 'Codex', 'bin', 'codex' + exe),
     path.join(home, '.local', 'bin', 'codex' + exe),
     path.join(process.env.APPDATA || '', 'npm', 'codex.cmd'),

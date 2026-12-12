@@ -70,7 +70,7 @@ function rowHtml(k) {
   else if (r?.st === 'page') body = `<div class="cli-hint">Finish the install in your browser, then click Check again</div><button data-a="check" data-k="${k}">Check again</button>`;
   else if (r?.st === 'installed') body = `<div class="cli-ok">✓ Installed</div><button class="primary" data-a="signin" data-k="${k}">Sign in</button>`;
   else if (r?.st === 'signin') body = `<div class="cli-ok">✓ Installed</div><div class="cli-hint">Sign in in the window that opened, then you're ready</div>`;
-  else if (r?.st === 'signinfail') body = `<div class="cli-ok">✓ Installed</div><div class="cli-bad">Couldn't open the sign-in window</div>${r.error ? `<div class="cli-err">${esc(r.error)}</div>` : ''}<div class="cli-acts"><button data-a="signin" data-k="${k}">Try again</button></div>`;
+  else if (r?.st === 'signinfail') body = `<div class="cli-ok">✓ Installed</div><div class="cli-bad">Couldn't open the sign-in window</div>${r.error ? `<div class="cli-err">${esc(r.error)}</div>` : ''}<div class="cli-acts"><button data-a="signin" data-k="${k}">Try again</button><button data-a="install" data-k="${k}">Install again</button><a href="${t.page}" target="_blank" rel="noopener">Download page</a></div>`;
   else if (r?.st === 'failed') body =`<div class="cli-bad">Install didn't finish</div>${r.error ? `<div class="cli-err">${esc(r.error)}</div>` : ''}<div class="cli-acts"><button data-a="install" data-k="${k}">Try again</button><a href="${t.page}" target="_blank" rel="noopener">Download page</a></div>`;
   else body = `<button class="primary" data-a="install" data-k="${k}">Install</button>`;
   return `<div class="cli-row">${head}<div class="cli-body">${body}</div></div>`;
@@ -121,8 +121,11 @@ async function install(k) {
       const s = await installState(k);
       if (rows[k] !== row || s.running || !s.done) return;
       clearInterval(row.timer);
-      if (s.ok) { row.st = 'installed'; await refresh(); }
-      else { rows[k] = { st: 'failed', error: s.error }; }
+      if (s.ok) {
+        await refresh();
+        if (missing(k)) rows[k] = { st: 'failed', error: "The installer finished, but Datum CAM can't find it yet." };
+        else row.st = 'installed';
+      } else { rows[k] = { st: 'failed', error: s.error }; }
       render();
     } catch { /* server hiccup, keep polling */ }
   }, 2000);
