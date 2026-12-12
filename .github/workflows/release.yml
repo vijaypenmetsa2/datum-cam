@@ -113,11 +113,13 @@ jobs:
             $ports | Select-Object -Unique
           }
 
-          function Test-AppServer([int]$TimeoutSec = 30) {
+          function Test-AppServer([int]$TimeoutSec = 60) {
             $deadline = (Get-Date).AddSeconds($TimeoutSec)
             do {
               if ((Get-AppProcesses).Count -eq 0) { throw 'App process exited before the server answered.' }
-              foreach ($port in (Get-AppPorts)) {
+              $found = @(Get-AppPorts)
+              if ($found.Count -gt 0) { Write-Host "Checking ports: $($found -join ', ')" } else { Write-Host 'No listening ports yet' }
+              foreach ($port in $found) {
                 try {
                   $r = Invoke-WebRequest -Uri "http://127.0.0.1:$port/" -UseBasicParsing -TimeoutSec 5
                   if ($r.StatusCode -eq 200) { Write-Host "Server answered HTTP 200 on port $port"; return }
@@ -136,7 +138,7 @@ jobs:
             $procs = Get-AppProcesses
             if ($procs.Count -eq 0) { throw "No process matching 'Datum*' is running $WaitSec s after launching '$Exe'." }
             Write-Host ("Running: " + (($procs | ForEach-Object { "$($_.ProcessName)[$($_.Id)]" }) -join ', '))
-            Test-AppServer 30
+            Test-AppServer 60
           }
           '@
           Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'helpers.ps1') -Value $helper -Encoding utf8

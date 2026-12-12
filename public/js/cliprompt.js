@@ -1,9 +1,10 @@
-// Small card under the Claude / ChatGPT buttons that offers to install a missing AI tool.
+// Small card under the Claude / ChatGPT / Gemini buttons that offers to install a missing AI tool.
 import { signinCli } from './ai.js';
 
 const TOOLS = {
   claude: { name: 'Claude Code', sub: 'uses your Claude subscription', cmd: 'irm https://claude.ai/install.ps1 | iex', page: 'https://code.claude.com/docs/en/setup', login: 'claude' },
   codex: { name: 'Codex', sub: 'uses your ChatGPT subscription', cmd: 'irm https://chatgpt.com/codex/install.ps1 | iex', page: 'https://github.com/openai/codex', login: 'codex login' },
+  gemini: { name: 'Antigravity CLI', sub: 'uses your Google AI subscription (Gemini)', cmd: 'irm https://antigravity.google/cli/install.ps1 | iex', page: 'https://antigravity.google/docs/cli/install', login: 'agy' },
 };
 const OFF_KEY = 'datum.cliPrompt.off';
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));

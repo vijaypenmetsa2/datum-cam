@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { ask, status, extractJson, usage, findClaude, findCodex } from './ai.js';
+import { ask, status, extractJson, usage, findClaude, findCodex, findGemini, geminiModels } from './ai.js';
 import { markFakeInstalled, startSignin } from './cliinstall.js';
 import ncsender from './ncsender.js';
 import { updateRouter } from './update.js';
@@ -48,18 +48,18 @@ if (process.env.DATUM_PRETEND_MISSING) {
 }
 app.post('/api/ai/signin', (req, res) => {
   const provider = req.body?.provider;
-  const r = startSignin(provider, provider === 'codex' ? findCodex() : provider === 'claude' ? findClaude() : null);
+  const r = startSignin(provider, provider === 'codex' ? findCodex() : provider === 'gemini' ? findGemini() : provider === 'claude' ? findClaude() : null);
   res.status(r.status).json(r.body);
 });
 
 // Subscription usage meters for the top bar. ?refresh=1 forces a fresh reading.
 app.get('/api/ai/usage', async (req, res) => {
-  try { res.json(await usage(req.query.provider === 'codex' ? 'codex' : 'claude', req.query.refresh === '1')); }
+  try { res.json(await usage(['codex', 'gemini'].includes(req.query.provider) ? req.query.provider : 'claude', req.query.refresh === '1')); }
   catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // Models the user can pick. ChatGPT models come from Codex's own cache of what the account offers.
-app.get('/api/ai/models', (_req, res) => {
+app.get('/api/ai/models', async (_req, res) => {
   const claude = [
     { id: '', name: 'Default (Claude Code setting)' },
     { id: 'opus', name: 'Claude Opus (most capable)' },
@@ -72,7 +72,10 @@ app.get('/api/ai/models', (_req, res) => {
     const cache = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.codex', 'models_cache.json'), 'utf8'));
     for (const m of cache.models || []) if (m.slug && m.visibility !== 'hide') codex.push({ id: m.slug, name: m.display_name || m.slug });
   } catch { /* Codex not set up yet */ }
-  res.json({ claude, codex });
+  // Antigravity lists its models via `agy models` (cached; just the default if agy is missing or fails).
+  let gemini = [{ id: '', name: 'Default (Antigravity setting)' }];
+  try { gemini = await geminiModels(); } catch { /* keep the default */ }
+  res.json({ claude, codex, gemini });
 });
 
 // Live version: streams NDJSON events {type:'status'|'progress'|'done'|'error'}.
@@ -94,7 +97,7 @@ app.post('/api/ai/stream', async (req, res) => {
   res.end();
 });
 
-// Body: { provider: 'claude'|'codex', prompt, images:[{name,data:dataURL}], model?, json?:bool }
+// Body: { provider: 'claude'|'codex'|'gemini', prompt, images:[{name,data:dataURL}], model?, json?:bool }
 app.post('/api/ai/ask', async (req, res) => {
   const t0 = Date.now();
   try {

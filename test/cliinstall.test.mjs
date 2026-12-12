@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-process.env.DATUM_PRETEND_MISSING = 'claude,codex';
+process.env.DATUM_PRETEND_MISSING = 'claude,codex,gemini';
 process.env.DATUM_FAKE_CLI_INSTALL = '1';
-const { mergePath, refreshPathFromRegistry } = await import('../server/ai.js');
+const { mergePath, refreshPathFromRegistry, parseGeminiEvent, parseAgyModels } = await import('../server/ai.js');
 const { startServer } = await import('../server/index.js');
 
 // mergePath
@@ -14,6 +14,16 @@ assert.equal(mergePath(undefined, 'a', { platform: 'linux' }), 'a');
 assert.equal(mergePath('a', '', { platform: 'linux' }), 'a');
 assert.doesNotThrow(() => refreshPathFromRegistry({ force: true }));
 
+// parseGeminiEvent
+assert.deepEqual(parseGeminiEvent({ event: 'init', init: {} }), { kind: 'init' });
+assert.deepEqual(parseGeminiEvent({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'ACTIVE', text_delta: 'hi' } }), { kind: 'text', text: 'hi' });
+assert.equal(parseGeminiEvent({ event: 'step_update', step_update: { step_type: 'tool', state: 'ACTIVE', tool_name: 'view_file' } }).name, 'view_file');
+assert.equal(parseGeminiEvent({ event: 'step_update', step_update: { step_type: 'checkpoint' } }).kind, 'ignore');
+assert.deepEqual(parseGeminiEvent({ event: 'result', result: { status: 'SUCCESS', response: 'done' } }), { kind: 'result', ok: true, response: 'done', error: '' });
+const bad = parseGeminiEvent({ event: 'result', result: { status: 'ERROR', error: { message: 'quota' } } });
+assert.equal(bad.ok, false); assert.equal(bad.error, 'quota');
+assert.equal(parseGeminiEvent(null).kind, 'ignore');
+
 // HTTP
 const port = await startServer(0);
 const base = `http://127.0.0.1:${port}/api/ai`;
@@ -21,7 +31,7 @@ const post = (u, b) => fetch(base + u, { method: 'POST', headers: { 'content-typ
 const get = async u => (await fetch(base + u)).json();
 
 let st = await get('/status');
-assert.equal(st.claude.installed, false); assert.equal(st.codex.installed, false);
+assert.equal(st.claude.installed, false); assert.equal(st.codex.installed, false); assert.equal(st.gemini.installed, false);
 assert.equal((await post('/install', { provider: 'claude' })).status, 404);
 assert.equal((await post('/_pretend-installed', { provider: 'bogus' })).status, 400);
 assert.equal((await post('/signin', { provider: 'bogus' })).status, 400);
@@ -31,6 +41,13 @@ assert.deepEqual(await (await post('/_pretend-installed', { provider: 'claude' }
 st = await get('/status');
 assert.deepEqual(st.claude, { installed: true, version: 'fake' });
 assert.equal(st.codex.installed, false);
+assert.deepEqual(await (await post('/signin', { provider: 'gemini' })).json(), { ok: true });
+assert.deepEqual(await (await post('/_pretend-installed', { provider: 'gemini' })).json(), { ok: true });
+st = await get('/status');
+assert.deepEqual(st.gemini, { installed: true, version: 'fake' });
+const u = await get('/usage?provider=gemini');
+assert.equal(u.unsupported, true);
+assert.deepEqual((await get('/models')).gemini[0].id, '');
 
 console.log('cliinstall tests passed');
 process.exitCode = 0;

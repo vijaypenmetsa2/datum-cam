@@ -1,6 +1,7 @@
 // AI bridge: drives the locally installed, subscription-authenticated CLIs.
 //   Claude  -> `claude -p`      (signed in with a Claude Pro/Max subscription)
 //   ChatGPT -> `codex exec`     (signed in with a ChatGPT Plus/Pro subscription)
+//   Gemini  -> `agy -p`         (Google Antigravity CLI, signed in with a Google account)
 // No API keys are used. API-key env vars are removed from the child environment
 // so the CLIs can never silently fall back to pay-per-token API billing.
 
@@ -98,10 +99,22 @@ export function findCodex() {
   ]);
 }
 
+export function findGemini() {
+  const home = os.homedir();
+  const local = process.env.LOCALAPPDATA || '';
+  return lookup('agy', 'AGY_CLI_PATH', () => [
+    path.join(local, 'agy', 'bin', 'agy' + exe),            // documented Windows install dir
+    path.join(local, 'Antigravity', 'bin', 'agy' + exe),
+    path.join(local, 'Antigravity', 'agy' + exe),
+    path.join(home, '.local', 'bin', 'agy' + exe),          // documented macOS/Linux dir
+  ]);
+}
+
 function subscriptionEnv() {
   const env = { ...process.env };
   // Force subscription auth: never let the CLIs bill an API key.
-  for (const k of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY', 'CODEX_API_KEY']) delete env[k];
+  for (const k of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY', 'CODEX_API_KEY',
+    'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_GENAI_USE_GCA', 'GOOGLE_CLOUD_PROJECT', 'GOOGLE_APPLICATION_CREDENTIALS', 'AGY_ADC_AUTH']) delete env[k];
   return env;
 }
 
@@ -112,7 +125,7 @@ function killTree(child) {
   else child.kill('SIGTERM');
 }
 
-function run(cmd, args, { input, cwd, timeoutMs = 600000, onLine, signal }) {
+function run(cmd, args, { input, cwd, timeoutMs = 600000, onLine, onStderr, signal }) {
   return new Promise((resolve, reject) => {
     const needsShell = isWin && /\.(cmd|bat)$/i.test(cmd);
     const child = spawn(needsShell ? `"${cmd}"` : cmd, args, {
@@ -131,7 +144,7 @@ function run(cmd, args, { input, cwd, timeoutMs = 600000, onLine, signal }) {
       let i;
       while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (line) { try { onLine(line); } catch { /* ignore */ } } }
     });
-    child.stderr.on('data', d => { err += d; });
+    child.stderr.on('data', d => { err += d; if (onStderr) { try { onStderr(String(d)); } catch { /* ignore */ } } });
     child.on('error', e => finish(reject, e));
     child.on('close', code => {
       if (buf.trim() && onLine) { try { onLine(buf.trim()); } catch { /* ignore */ } }
@@ -248,14 +261,101 @@ async function askCodex(prompt, images, model, { emit = () => {}, signal } = {})
   }
 }
 
+// Pure: interpret one line of `agy --output-format stream-json` (NDJSON, field `event`).
+// Returns {kind:'init'|'text'|'tool'|'result'|'ignore', ...}.
+export function parseGeminiEvent(ev) {
+  if (!ev || typeof ev !== 'object') return { kind: 'ignore' };
+  if (ev.event === 'init') return { kind: 'init' };
+  if (ev.event === 'step_update' && ev.step_update) {
+    const u = ev.step_update;
+    if (u.step_type === 'agent_response' && u.text_delta) return { kind: 'text', text: String(u.text_delta) };
+    if (u.step_type === 'tool' && u.state === 'ACTIVE') return { kind: 'tool', name: u.tool_name || u.tool_info?.name || '' };
+    return { kind: 'ignore' };
+  }
+  if (ev.event === 'result' && ev.result) {
+    const r = ev.result;
+    const ok = !r.status || String(r.status).toUpperCase() === 'SUCCESS';
+    return { kind: 'result', ok, response: r.response == null ? '' : String(r.response), error: r.error ? (r.error.message || String(r.error)) : (ok ? '' : `Gemini finished with status ${r.status}`) };
+  }
+  return { kind: 'ignore' };
+}
+
+const GEMINI_AUTH_RE = /authentication|log in/i;
+const GEMINI_SIGNIN_MSG = "Gemini isn't signed in yet. Click the Gemini button, then Sign in (or type agy in PowerShell) and log in with your Google account.";
+
+// Pure: parse `agy models` output ("slug<TAB>Display Name" lines, plus a "Fetching..." header).
+export function parseAgyModels(text) {
+  const out = [];
+  for (const line of String(text || '').split(/\r?\n/)) {
+    if (!line.includes('\t')) continue;
+    const i = line.indexOf('\t');
+    const id = line.slice(0, i).trim(), name = line.slice(i + 1).trim();
+    if (id && !/\s/.test(id)) out.push({ id, name: name || id });
+  }
+  return out;
+}
+
+let geminiModelCache = null; // { at, list }
+export async function geminiModels() {
+  const def = [{ id: '', name: 'Default (Antigravity setting)' }];
+  try {
+    if (geminiModelCache && Date.now() - geminiModelCache.at < 600000) return geminiModelCache.list;
+    const cmd = findGemini();
+    if (!cmd) return def;
+    const { out } = await run(cmd, ['models'], { timeoutMs: 20000 });
+    const list = [...def, ...parseAgyModels(out)];
+    if (list.length > 1) geminiModelCache = { at: Date.now(), list };
+    return list;
+  } catch { return def; }
+}
+
+async function askGemini(prompt, images, model, { emit = () => {}, signal } = {}) {
+  const cmd = findGemini();
+  if (!cmd) throw new Error('Antigravity CLI (agy) not found. Install it and run `agy` once to sign in with your Google account.');
+  const { dir, files } = writeImages(images);
+  try {
+    let full = prompt;
+    if (files.length) {
+      full = `Before answering, view each of these rendered screenshots (they are in your workspace):\n` +
+        files.map(f => `- ${f.file}  (${f.name})`).join('\n') + `\n\n` + prompt;
+    }
+    // Windows command lines max out near 32k chars; hand very long prompts over as a file.
+    if (full.length > 20000) {
+      const pf = path.join(dir, 'prompt.md');
+      fs.writeFileSync(pf, full);
+      full = `Read the file ${pf} and follow the instructions in it exactly. Reply with only the answer it asks for.`;
+    }
+    const args = ['-p', full, '--output-format', 'stream-json', '--add-dir', dir];
+    if (model) args.push('--model', model);
+    const w = textWatcher(emit);
+    let result = null, error = '';
+    emit({ type: 'status', text: 'Connected to Gemini' });
+    await run(cmd, args, {
+      cwd: dir, signal,
+      onLine: line => {
+        const p = parseGeminiEvent(JSON.parse(line));
+        if (p.kind === 'init') emit({ type: 'status', text: 'Gemini is thinking' });
+        else if (p.kind === 'text') w.add(p.text);
+        else if (p.kind === 'tool') emit({ type: 'status', text: p.name ? `Gemini is using ${p.name}` : 'Gemini is working' });
+        else if (p.kind === 'result') { result = p.response; error = p.ok ? '' : p.error; }
+      },
+    });
+    if (error) throw new Error(error);
+    return { text: String(result || w.text).trim(), provider: 'gemini' };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export async function ask({ provider = 'claude', prompt, images = [], model }, opts = {}) {
   if (!prompt) throw new Error('prompt is required');
+  if (provider === 'gemini') return askGemini(prompt, images, model, opts);
   return provider === 'codex' ? askCodex(prompt, images, model, opts) : askClaude(prompt, images, model, opts);
 }
 
 export async function status() {
   const result = {};
-  for (const [name, finder, args] of [['claude', findClaude, ['--version']], ['codex', findCodex, ['--version']]]) {
+  for (const [name, finder, args] of [['claude', findClaude, ['--version']], ['codex', findCodex, ['--version']], ['gemini', findGemini, ['--version']]]) {
     const ov = statusOverride(name);
     if (ov) { result[name] = ov; continue; }
     const p = finder();
@@ -264,7 +364,10 @@ export async function status() {
       const { out } = await run(p, args, { timeoutMs: 20000 });
       result[name] = { installed: true, version: out.trim().split('\n')[0] };
     } catch (e) {
-      result[name] = { installed: true, version: 'unknown', error: String(e.message).slice(0, 200) };
+      // `agy --version` isn't documented; a found agy binary still counts as installed.
+      result[name] = name === 'gemini'
+        ? { installed: true, version: 'unknown' }
+        : { installed: true, version: 'unknown', error: String(e.message).slice(0, 200) };
     }
   }
   return result;
@@ -295,6 +398,7 @@ export function extractJson(text) {
 // ---------------------------------------------------------------- subscription usage
 // Claude reports usage inside every streamed request; Codex answers a direct query.
 export const usageCache = { claude: null, codex: null };
+// Gemini (agy) has no usage meter we can read from here.
 
 function noteClaudeUsage(info) {
   const w = info?.unifiedWindows || {};
@@ -344,6 +448,7 @@ function codexUsage() {
 }
 
 export async function usage(provider, refresh = false) {
+  if (provider === 'gemini') return { unsupported: true, message: "Usage isn't available for Gemini" };
   if (provider === 'codex') return codexUsage();
   if (!refresh && usageCache.claude) return usageCache.claude;
   return claudeUsage();

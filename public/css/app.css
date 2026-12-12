@@ -407,7 +407,7 @@ button .spinner { width: 12px; height: 12px; }
 .cmp-legend i { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
 
 /* ---- "install Claude / Codex" card under the provider buttons ---- */
-.cli-card { position: fixed; z-index: 1000; width: 460px; max-width: calc(100vw - 16px); padding: 12px 14px; background: var(--panel); color: var(--text); border: 1px solid var(--line2); border-radius: var(--r-lg); box-shadow: var(--shadow); font-size: 12px; }
+.cli-card { position: fixed; z-index: 1000; width: 490px; max-width: calc(100vw - 16px); padding: 12px 14px; background: var(--panel); color: var(--text); border: 1px solid var(--line2); border-radius: var(--r-lg); box-shadow: var(--shadow); font-size: 12px; }
 [data-theme="light"] .cli-card { background: #f3f3f3; }
 .cli-card::before { content: ""; position: absolute; top: -6px; right: 40px; width: 10px; height: 10px; background: inherit; border-left: 1px solid var(--line2); border-top: 1px solid var(--line2); transform: rotate(45deg); }
 .cli-title { font-weight: 600; font-size: 13px; margin-bottom: 8px; }

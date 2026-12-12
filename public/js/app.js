@@ -49,7 +49,7 @@ const state = {
   post: { post: 'grbl', units: 'mm', programName: 'part', programNumber: 1001, arcs: true },
   summary: null,
   view: { machine: true, part: true, stock: true, paths: true },
-  models: { claude: '', codex: '' },
+  models: { claude: '', codex: '', gemini: '' },
   theme: 'auto',
 };
 let machineRaw = null;   // THREE.Object3D as imported
@@ -107,7 +107,10 @@ function busy(text) {
   const upd = () => { $('#busyText').textContent = `${text}  ${Math.round((Date.now() - t0) / 1000)}s`; };
   upd(); busyTimer = setInterval(upd, 1000);
 }
-const providerName = () => state.provider === 'codex' ? 'ChatGPT (Codex CLI)' : 'Claude (Claude Code CLI)';
+const AI_NAMES = { claude: 'Claude', codex: 'ChatGPT', gemini: 'Gemini' };
+const CLI_NAMES = { claude: 'Claude Code CLI', codex: 'Codex CLI', gemini: 'Antigravity CLI' };
+const MODEL_EXAMPLES = { claude: 'claude-opus-5-5', codex: 'gpt-6.2-sol', gemini: 'gemini-3-pro' };
+const providerName = () => `${AI_NAMES[state.provider] || 'Claude'} (${CLI_NAMES[state.provider] || 'Claude Code CLI'})`;
 const toolById = id => state.tools.find(t => t.id === id);
 const opById = id => state.ops.find(o => o.id === id);
 
@@ -1884,7 +1887,7 @@ function recordMs(kind, ms) {
   d[k] = d[k] ? Math.round(d[k] * 0.6 + ms * 0.4) : ms;
   localStorage.setItem('vanguard.durations', JSON.stringify(d));
 }
-const aiName = () => state.provider === 'codex' ? 'ChatGPT' : 'Claude';
+const aiName = () => AI_NAMES[state.provider] || 'Claude';
 const fmtLeft = ms => { const s = Math.ceil(ms / 1000); return s >= 60 ? `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, '0')} s` : `${s} s`; };
 
 class TaskPanel {
@@ -1972,7 +1975,7 @@ async function runAI(panel, { kind, prompt, images = [], label }) {
       onEvent: ev => { if (ev.type === 'status') panel.status(ev.text, 'ai'); else if (ev.type === 'progress') panel.chars(ev.chars); else if (ev.type === 'usage') renderUsage(ev.usage); },
     });
     recordMs(kind, Date.now() - t0);
-    if (state.provider === 'codex') refreshUsage();
+    if (state.provider === 'codex') refreshUsage();  // Claude's meter refreshes on its own timer; Gemini has none
     return r;
   } catch (e) {
     if (e.name === 'AbortError' || panel.cancelled) throw Object.assign(new Error('Cancelled'), { cancelled: true });
@@ -2135,7 +2138,7 @@ function showPlanResult(plan, total, r) {
         <div><span>Operations</span><b>${ok.length}${bad.length ? ` <small class="bad-txt">(${bad.length} failed)</small>` : ''}</b></div>
         <div><span>Tool changes</span><b>${total.toolChanges}</b></div>
       </div>
-      <div class="ai-card"><p><b>Plan (${r.provider === 'codex' ? 'ChatGPT' : 'Claude'}):</b> ${esc(plan.summary || '')}</p>${plan.setupNotes ? `<p><b>Setup:</b> ${esc(plan.setupNotes)}</p>` : ''}</div>
+      <div class="ai-card"><p><b>Plan (${AI_NAMES[r.provider] || 'Claude'}):</b> ${esc(plan.summary || '')}</p>${plan.setupNotes ? `<p><b>Setup:</b> ${esc(plan.setupNotes)}</p>` : ''}</div>
       ${state.orderReasons?.length ? `<h5>ORDER</h5>${reasonsHtml(state.orderReasons)}` : ''}
       <h5>OPERATIONS</h5>${state.ops.map((o, i) => `<div class="plan-op">${icon(OPS[o.type]?.icon || 'cube', 18)}<div style="flex:1"><b>${i + 1}. ${esc(o.name)}</b><small>${esc(toolLabel(toolById(o.toolId)))}</small></div><span class="${failed(o) ? 'bad-txt' : ''}">${o.stats && !failed(o) ? fmtTime(o.stats.seconds) : 'failed'}</span></div>`).join('')}
       <h5>TOOL CHANGES</h5><p class="muted-p">${esc(toolChangeInfo())}</p>
@@ -2566,11 +2569,11 @@ $('#btnOpenProject').onclick = () => {
 const blobToB64 = b => new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(b); });
 
 // ------------------------------------------------------------------ AI provider, model, usage
-let modelLists = { claude: [], codex: [] };
+let modelLists = { claude: [], codex: [], gemini: [] };
 function setProvider(p) {
   state.provider = p;
   document.querySelectorAll('#providerSwitch button').forEach(b => b.classList.toggle('on', b.dataset.p === p));
-  $('#chatProvider').textContent = p === 'codex' ? 'ChatGPT' : 'Claude';
+  $('#chatProvider').textContent = AI_NAMES[p] || 'Claude';
   renderModelSelect();
   refreshUsage();
   persistSoon();
@@ -2587,7 +2590,7 @@ function renderModelSelect() {
 $('#modelSelect').onchange = async e => {
   let v = e.target.value;
   if (v === '__custom') {
-    v = await promptDialog('Use a different model', `Type the exact model name for ${aiName()} (for example ${state.provider === 'codex' ? 'gpt-6.2-sol' : 'claude-opus-5-5'}).`, state.models[state.provider] || '');
+    v = await promptDialog('Use a different model', `Type the exact model name for ${aiName()} (for example ${MODEL_EXAMPLES[state.provider] || 'claude-opus-5-5'}).`, state.models[state.provider] || '');
     if (v == null) { renderModelSelect(); return; }
   }
   state.models[state.provider] = v.trim();
@@ -2614,6 +2617,8 @@ async function loadModels() {
 let usageT = null;
 function renderUsage(u) {
   const el = $('#usage');
+  if (u?.unsupported) { el.innerHTML = ''; el.title = ''; el.style.display = 'none'; return; }
+  el.style.display = '';
   if (!u || u.error) { el.innerHTML = `<span class="u-empty" title="${esc(u?.error || '')}">Usage —</span>`; return; }
   const when = t => t ? new Date(t).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : '?';
   const meter = (label, w) => {
@@ -2628,10 +2633,11 @@ function renderUsage(u) {
 async function refreshUsage(force = false) {
   clearTimeout(usageT);
   const p = state.provider;
+  if (p === 'gemini') { renderUsage({ unsupported: true }); return; }
   try {
     const r = await fetch(`/api/ai/usage?provider=${p}${force ? '&refresh=1' : ''}`);
     const u = await r.json();
-    if (p === state.provider) renderUsage(r.ok ? u : { error: u.error });
+    if (p === state.provider) renderUsage(u?.unsupported ? u : r.ok ? u : { error: u.error });
   } catch (e) { renderUsage({ error: e.message }); }
   usageT = setTimeout(refreshUsage, 60 * 1000);
 }
@@ -2640,10 +2646,10 @@ $('#usage').onclick = () => refreshUsage(true);
 async function checkAI() {
   try {
     const s = await aiStatus();
-    for (const [k, el] of [['claude', '#dotClaude'], ['codex', '#dotCodex']]) {
+    for (const [k, el] of [['claude', '#dotClaude'], ['codex', '#dotCodex'], ['gemini', '#dotGemini']]) {
       const d = $(el), v = s[k];
       d.className = 'dot ' + (v?.installed && !v.error ? 'ok' : 'bad');
-      d.parentElement.title = v?.installed ? `${v.version || ''} — uses your ${k === 'claude' ? 'Claude' : 'ChatGPT'} subscription login` : `${k} CLI not found — install it and sign in`;
+      d.parentElement.title = v?.installed ? `${v.version || ''} — uses your ${AI_NAMES[k]} subscription login` : `${CLI_NAMES[k]} not found — install it and sign in`;
     }
     updateCliPrompt(s);
   } catch { /* server offline */ }
@@ -2871,12 +2877,12 @@ function openSettings(section) {
       <div class="set-body">
       <section id="sec-General"><h5>GENERAL</h5><div class="fields">
         <label>Appearance</label><select data-s="theme">${opt('auto', state.theme, 'Follow Windows')}${opt('light', state.theme, 'Light')}${opt('dark', state.theme, 'Dark')}</select>
-        <label>AI provider</label><select data-s="provider">${opt('claude', state.provider, 'Claude')}${opt('codex', state.provider, 'ChatGPT')}</select>
+        <label>AI provider</label><select data-s="provider">${opt('claude', state.provider, 'Claude')}${opt('codex', state.provider, 'ChatGPT')}${opt('gemini', state.provider, 'Gemini')}</select>
         <label>AI fixes failed operations automatically</label><input type="checkbox" data-s="autoFix" ${s.autoFix !== false ? 'checked' : ''} />
         <label>Deburr / chamfer edges<small>Let the AI add chamfer passes (off: only when you ask)</small></label><input type="checkbox" data-s="deburr" ${s.deburr ? 'checked' : ''} />
         <label>Skip cuts in the air<small>Removes passes that never touch material (uses the stock left by earlier operations)</small></label><input type="checkbox" data-s="trimAir" ${s.trimAir !== false ? 'checked' : ''} />
         <label>Clamp clearance<small>Extra distance kept from clamps and keep-out zones</small></label><div class="unit"><input data-s="fixtureClearance" value="${s.fixtureClearance}" /><span>mm</span></div>
-      </div><p class="muted-p">🔒 Everything — projects, parts, tools — is stored on this computer and works offline. Only the AI features use the internet, through your own Claude / ChatGPT login.</p></section>
+      </div><p class="muted-p">🔒 Everything — projects, parts, tools — is stored on this computer and works offline. Only the AI features use the internet, through your own Claude / ChatGPT / Gemini login.</p></section>
 
       <section id="sec-Machine & run time"><h5>MACHINE &amp; RUN TIME</h5><div class="fields">
         <label>Machine</label><button id="setMachine">${icon('machine', 14)}${esc(m.name)}…</button>

@@ -1,10 +1,10 @@
-// Sign-in helper for the Claude Code and Codex CLIs, plus test hooks.
+// Sign-in helper for the Claude Code, Codex and Antigravity (agy) CLIs, plus test hooks.
 // Installing is done by the user (the card shows the PowerShell command); nothing is installed from here.
 
 import { spawn } from 'node:child_process';
 
-const PROVIDERS = ['claude', 'codex'];
-const NAMES = { claude: 'Claude Code', codex: 'Codex' };
+const PROVIDERS = ['claude', 'codex', 'gemini'];
+const NAMES = { claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini (Antigravity)' };
 
 const fakeInstalled = new Set();                  // providers marked installed via the test-only route
 const isFake = () => process.env.DATUM_FAKE_CLI_INSTALL === '1';
@@ -24,7 +24,7 @@ export function markFakeInstalled(provider) {
   return true;
 }
 
-// Opens a NEW visible console running the CLI's interactive sign-in. `cliPath` comes from findClaude()/findCodex().
+// Opens a NEW visible console running the CLI's interactive sign-in. `cliPath` comes from findClaude()/findCodex()/findGemini(). agy has no login subcommand: its first run starts Google sign-in.
 export function startSignin(provider, cliPath) {
   if (!PROVIDERS.includes(provider)) return { status: 400, body: { ok: false, error: 'Unknown provider' } };
   if (isFake()) return { status: 200, body: { ok: true } };
@@ -34,7 +34,7 @@ export function startSignin(provider, cliPath) {
     let child;
     if (process.platform === 'win32') {
       // `start` opens a new visible console window; cmd /k keeps it open after sign-in.
-      child = spawn('cmd.exe', ['/c', 'start', `"Sign in to ${provider === 'codex' ? 'Codex' : 'Claude'}"`, 'cmd.exe', '/k', `"${cliPath}"`, ...args],
+      child = spawn('cmd.exe', ['/c', 'start', `"Sign in to ${provider === 'codex' ? 'Codex' : provider === 'gemini' ? 'Gemini' : 'Claude'}"`, 'cmd.exe', '/k', `"${cliPath}"`, ...args],
         { detached: true, windowsHide: true, stdio: 'ignore', windowsVerbatimArguments: true });
     } else {
       child = spawn(cliPath, args, { detached: true, stdio: 'ignore' });
