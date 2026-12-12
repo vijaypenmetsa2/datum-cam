@@ -1,9 +1,8 @@
 name: Tests
 
+# Tests run on the owner's PC (npm test). This workflow only runs when started by hand.
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read

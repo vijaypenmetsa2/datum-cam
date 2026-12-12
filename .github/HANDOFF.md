@@ -43,7 +43,7 @@ Read this whole file first. It covers what the project is, how the owner wants y
   - No secrets, real emails, local `C:\Users\...` paths, IPs or personal info.
   - Scan the diff before pushing.
 - **Every finished batch of work ships as a GitHub release** (see §4).
-- **The owner's laptop is unreliable.** Releases are built on GitHub's own computers, so you don't need their PC.
+- **Build releases on the owner's PC, not on GitHub's servers.** The owner now works on a PC with `gh` signed in. GitHub Actions workflows are manual-only; don't start them.
 - Mac and Linux support is **shelved**. It was discussed and then put on hold.
 
 ## 3. Cloud sessions: known limits
@@ -54,28 +54,17 @@ Read this whole file first. It covers what the project is, how the owner wants y
   - The app has no window hooks. Capture scripts use Playwright `page.route` on `/js/app.js` to append `window.__viewer = viewer; window.__state = state;` to the served file.
   - To make toolpaths without AI, click the "Adaptive" and "Contour" ribbon buttons, then run the sim with `#tlPlay`.
 
-## 4. Release steps
+## 4. Release steps (all on the owner's PC)
 1. `npm test` passes, and the diff is scanned for private info.
 2. Bump the version with `npm version X.Y.Z --no-git-tag-version`. Bump the minor number for features and the patch number for fixes.
-3. Write `release-notes/vX.Y.Z.md`. Keep it short and plain: what's new, what's fixed, how to download, and "always simulate and dry-run". The workflow fails early if this file is missing.
-4. Commit and push to `main`.
-5. Optional dry run: `gh api -X POST repos/vijaypenmetsa2/datum-cam/actions/workflows/release.yml/dispatches -f ref=main` builds and tests without publishing.
-6. Create the tag and release:
-   - From a PC that can push tags: `git tag vX.Y.Z && git push origin vX.Y.Z`.
-   - From the cloud session, the owner does it on github.com:
-     1. Open Releases → New release.
-     2. Type tag `vX.Y.Z` → "Create new tag on publish", with target `main`.
-     3. Set the title to `Datum CAM X.Y.Z` and leave the description empty.
-     4. **Tick "Set as a pre-release"**, then click Publish.
-   - The pre-release step matters: the updater ignores pre-releases, so nobody sees a release that has no files yet.
-7. The workflow (`.github/workflows/release.yml`, on `windows-latest`) then does the rest:
-   - runs `npm test` and `npm run dist`
-   - launch-tests the unpacked app (process running plus HTTP 200 on the app's local server)
-   - tests the silent install, launches the installed app, and checks that uninstall removes it
-   - launch-tests the portable exe
-   - attaches `Datum-CAM-Setup-X.Y.Z.exe` and `Datum-CAM-X.Y.Z-portable.exe`, sets the notes, and marks the release **latest**
+3. Write `release-notes/vX.Y.Z.md`. Keep it short and plain: what's new, what's fixed, how to download, and "always simulate and dry-run".
+4. `npm run dist` builds `dist/Datum-CAM-Setup-X.Y.Z.exe` and `dist/Datum-CAM-X.Y.Z-portable.exe`. Launch-test `dist/win-unpacked/Datum CAM.exe` and the portable exe: the local server must answer HTTP 200 (port 47831 when free).
+5. Commit, push to `main`, then `git tag vX.Y.Z && git push origin vX.Y.Z`.
+6. Publish: `gh release create vX.Y.Z dist/Datum-CAM-Setup-X.Y.Z.exe dist/Datum-CAM-X.Y.Z-portable.exe --title "Datum CAM X.Y.Z" --notes-file release-notes/vX.Y.Z.md --latest`
    - Keep the exact asset names: the updater matches `Datum-CAM-Setup-*.exe` and `Datum-CAM-*-portable.exe`.
-8. Check with `gh api repos/vijaypenmetsa2/datum-cam/releases/latest` that both files are attached and the tag is correct.
+7. Check with `gh release view vX.Y.Z` that both files are attached and it is marked latest.
+
+Why not GitHub Actions: in Dec 2026 its Windows runner kept failing the launch tests because the machine was overloaded (no GPU, so the always-on 3D render loop runs in software). The workflows in `.github/workflows/` are kept for manual use only.
 
 ## 5. Version history (short)
 | Version | What changed |

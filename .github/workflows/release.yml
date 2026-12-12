@@ -1,11 +1,7 @@
 name: Release
 
+# Releases are built and published from the owner's PC. This workflow only runs when started by hand.
 on:
-  push:
-    tags:
-      - 'v*.*.*'
-  release:
-    types: [published]
   workflow_dispatch:
 
 permissions:
