@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { ask, status, extractJson, usage, findClaude, findCodex, findGemini, geminiModels } from './ai.js';
+import { ask, status, extractJson, usage, findClaude, findCodex, findGemini, geminiModels, refreshPathFromRegistryAsync } from './ai.js';
 import { markFakeInstalled, startSignin } from './cliinstall.js';
 import ncsender from './ncsender.js';
 import { updateRouter } from './update.js';
@@ -13,6 +13,17 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const app = express();
 const pkgVersion = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
 const serverOptions = {}; // set by startServer: { onQuit }
+// Diagnosis aid: with DATUM_REQUEST_LOG=<file>, append one line when each request starts and when it finishes.
+if (process.env.DATUM_REQUEST_LOG) {
+  const logFile = process.env.DATUM_REQUEST_LOG;
+  const log = line => fs.appendFile(logFile, `${new Date().toISOString()} ${line}\n`, () => {});
+  app.use((req, res, next) => {
+    const t0 = Date.now();
+    log(`${req.method} ${req.originalUrl} start`);
+    res.on('finish', () => log(`${req.method} ${req.originalUrl} done ${res.statusCode} ${Date.now() - t0}ms`));
+    next();
+  });
+}
 // Only this app's own page may call the API (blocks other websites from using your AI login).
 app.use('/api', (req, res, next) => {
   const origin = req.get('origin');
@@ -46,9 +57,12 @@ if (process.env.DATUM_PRETEND_MISSING) {
     res.json({ ok: true });
   });
 }
-app.post('/api/ai/signin', (req, res) => {
+app.post('/api/ai/signin', async (req, res) => {
   const provider = req.body?.provider;
-  const r = startSignin(provider, provider === 'codex' ? findCodex() : provider === 'gemini' ? findGemini() : provider === 'claude' ? findClaude() : null);
+  const finder = provider === 'codex' ? findCodex : provider === 'gemini' ? findGemini : provider === 'claude' ? findClaude : null;
+  let cliPath = finder ? finder() : null;
+  if (finder && !cliPath && await refreshPathFromRegistryAsync({ force: true })) cliPath = finder();
+  const r = startSignin(provider, cliPath);
   res.status(r.status).json(r.body);
 });
 

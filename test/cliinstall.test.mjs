@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 process.env.DATUM_PRETEND_MISSING = 'claude,codex,gemini';
 process.env.DATUM_FAKE_CLI_INSTALL = '1';
-const { mergePath, refreshPathFromRegistry, parseGeminiEvent, parseAgyModels } = await import('../server/ai.js');
+const { mergePath, refreshPathFromRegistryAsync, parseGeminiEvent, parseAgyModels } = await import('../server/ai.js');
 const { startServer } = await import('../server/index.js');
 
 // mergePath
@@ -12,7 +12,7 @@ assert.equal(mergePath('', '', { platform: 'win32' }), '');
 assert.equal(mergePath('', 'a;;b', { platform: 'win32' }), 'a;b');
 assert.equal(mergePath(undefined, 'a', { platform: 'linux' }), 'a');
 assert.equal(mergePath('a', '', { platform: 'linux' }), 'a');
-assert.doesNotThrow(() => refreshPathFromRegistry({ force: true }));
+{ const r = await refreshPathFromRegistryAsync({ force: true }); assert.equal(typeof r, 'boolean'); assert.equal(typeof (await refreshPathFromRegistryAsync()), 'boolean'); }
 
 // parseGeminiEvent
 assert.deepEqual(parseGeminiEvent({ event: 'init', init: {} }), { kind: 'init' });

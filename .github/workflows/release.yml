@@ -88,6 +88,9 @@ jobs:
       - name: Write test helpers
         run: |
           $helper = @'
+          # Every app the launch tests start inherits this, so the server logs each HTTP request here.
+          $env:DATUM_REQUEST_LOG = Join-Path $env:RUNNER_TEMP 'datum-requests.log'
+
           # The app prefers port 47831 but falls back to a random free port if it is taken,
           # so look up the ports the app processes are really listening on.
           function Get-AppProcesses { @(Get-Process -Name 'Datum*' -ErrorAction SilentlyContinue) }
@@ -128,6 +131,21 @@ jobs:
                 Write-Host "(no startup log at $log)"
               }
             }
+            Write-Host '--- last 60 lines of request log ---'
+            if (Test-Path -LiteralPath $env:DATUM_REQUEST_LOG) {
+              Get-Content -LiteralPath $env:DATUM_REQUEST_LOG -Tail 60 | ForEach-Object { Write-Host $_ }
+            } else {
+              Write-Host "(no request log at $env:DATUM_REQUEST_LOG)"
+            }
+            Write-Host '--- connections on port 47831 ---'
+            $conns = @(Get-NetTCPConnection -LocalPort 47831 -ErrorAction SilentlyContinue)
+            Write-Host (($conns | Format-Table LocalAddress,LocalPort,State,OwningProcess -AutoSize | Out-String))
+            foreach ($id in ($conns | ForEach-Object { $_.OwningProcess } | Select-Object -Unique)) {
+              $owner = Get-Process -Id $id -ErrorAction SilentlyContinue
+              if ($owner) { Write-Host ("PID {0} = {1}" -f $id, $owner.ProcessName) } else { Write-Host "PID $id = (not found)" }
+            }
+            Write-Host '--- curl /api/version ---'
+            Write-Host ((curl.exe -s -v --max-time 5 http://127.0.0.1:47831/api/version 2>&1) | Out-String)
             Write-Host '--- end diagnostics ---'
           }
 

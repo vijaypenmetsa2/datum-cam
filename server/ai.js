@@ -5,7 +5,8 @@
 // No API keys are used. API-key env vars are removed from the child environment
 // so the CLIs can never silently fall back to pay-per-token API billing.
 
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -46,10 +47,12 @@ export function mergePath(current, extra, { platform = process.platform } = {}) 
   return out.join(delim);
 }
 
-function regPath(key) {
+const execFileP = promisify(execFile);
+
+async function regPath(key) {
   try {
-    const out = execFileSync('reg', ['query', key, '/v', 'Path'], { encoding: 'utf8', windowsHide: true, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
-    const m = /^\s*Path\s+REG_(?:EXPAND_)?SZ\s+(.*)$/im.exec(out);
+    const { stdout } = await execFileP('reg', ['query', key, '/v', 'Path'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+    const m = /^\s*Path\s+REG_(?:EXPAND_)?SZ\s+(.*)$/im.exec(stdout);
     if (!m) return '';
     return m[1].trim().replace(/%([^%]+)%/g, (all, v) => {
       const k = Object.keys(process.env).find(x => x.toLowerCase() === v.toLowerCase());
@@ -59,26 +62,37 @@ function regPath(key) {
 }
 
 let lastPathRefresh = 0;
+let pathRefreshInFlight = null;
 // A running process keeps the PATH it started with; installers edit the registry PATH. Pull in new dirs.
-export function refreshPathFromRegistry({ force = false } = {}) {
-  if (process.platform !== 'win32') return false;
-  const now = Date.now();
-  if (!force && now - lastPathRefresh < 5000) return false;
-  lastPathRefresh = now;
-  try {
-    const extra = [regPath('HKCU\\Environment'), regPath('HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment')].filter(Boolean).join(';');
-    if (!extra) return false;
-    const key = Object.keys(process.env).find(k => k.toLowerCase() === 'path') || 'PATH';
-    const merged = mergePath(process.env[key], extra, { platform: 'win32' });
-    if (merged === process.env[key]) return false;
-    process.env[key] = merged;
-    return true;
-  } catch { return false; }
+// Asynchronous (never blocks the event loop), shared between concurrent callers, throttled to once per 30 s unless forced.
+export function refreshPathFromRegistryAsync({ force = false } = {}) {
+  if (process.platform !== 'win32') return Promise.resolve(false);
+  if (pathRefreshInFlight) return pathRefreshInFlight;
+  if (!force && Date.now() - lastPathRefresh < 30000) return Promise.resolve(false);
+  lastPathRefresh = Date.now();
+  pathRefreshInFlight = (async () => {
+    try {
+      const parts = await Promise.all([regPath('HKCU\\Environment'), regPath('HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment')]);
+      const extra = parts.filter(Boolean).join(';');
+      if (!extra) return false;
+      const key = Object.keys(process.env).find(k => k.toLowerCase() === 'path') || 'PATH';
+      const merged = mergePath(process.env[key], extra, { platform: 'win32' });
+      if (merged === process.env[key]) return false;
+      process.env[key] = merged;
+      return true;
+    } catch { return false; } finally { pathRefreshInFlight = null; lastPathRefresh = Date.now(); }
+  })();
+  return pathRefreshInFlight;
 }
 
+// Synchronous and cheap: current PATH plus fixed fallback locations only. Never spawns a process.
 function lookup(name, envVar, extras) {
-  const find = () => process.env[envVar] || whichSync(name) || firstExisting(extras());
-  return find() || (refreshPathFromRegistry() ? find() : null);
+  return process.env[envVar] || whichSync(name) || firstExisting(extras());
+}
+
+// Find a CLI; if missing, do one forced async PATH refresh and look again.
+async function findWithRefresh(finder) {
+  return finder() || ((await refreshPathFromRegistryAsync({ force: true })) ? finder() : null);
 }
 
 export function findClaude() {
@@ -190,7 +204,7 @@ function textWatcher(emit) {
 }
 
 async function askClaude(prompt, images, model, { emit = () => {}, signal } = {}) {
-  const cmd = findClaude();
+  const cmd = await findWithRefresh(findClaude);
   if (!cmd) throw new Error('Claude Code CLI not found. Install it and run `claude` once to sign in with your Claude subscription.');
   const { dir, files } = writeImages(images);
   try {
@@ -229,7 +243,7 @@ async function askClaude(prompt, images, model, { emit = () => {}, signal } = {}
 }
 
 async function askCodex(prompt, images, model, { emit = () => {}, signal } = {}) {
-  const cmd = findCodex();
+  const cmd = await findWithRefresh(findCodex);
   if (!cmd) throw new Error('Codex CLI not found. Install it and run `codex` once to sign in with your ChatGPT subscription.');
   const { dir, files } = writeImages(images);
   const outFile = path.join(dir, 'last-message.txt');
@@ -300,7 +314,7 @@ export async function geminiModels() {
   const def = [{ id: '', name: 'Default (Antigravity setting)' }];
   try {
     if (geminiModelCache && Date.now() - geminiModelCache.at < 600000) return geminiModelCache.list;
-    const cmd = findGemini();
+    const cmd = await findWithRefresh(findGemini);
     if (!cmd) return def;
     const { out } = await run(cmd, ['models'], { timeoutMs: 20000 });
     const list = [...def, ...parseAgyModels(out)];
@@ -310,7 +324,7 @@ export async function geminiModels() {
 }
 
 async function askGemini(prompt, images, model, { emit = () => {}, signal } = {}) {
-  const cmd = findGemini();
+  const cmd = await findWithRefresh(findGemini);
   if (!cmd) throw new Error('Antigravity CLI (agy) not found. Install it and run `agy` once to sign in with your Google account.');
   const { dir, files } = writeImages(images);
   try {
@@ -353,13 +367,17 @@ export async function ask({ provider = 'claude', prompt, images = [], model }, o
   return provider === 'codex' ? askCodex(prompt, images, model, opts) : askClaude(prompt, images, model, opts);
 }
 
-export async function status() {
+let statusCache = null;      // { at, value }
+let statusInFlight = null;
+let anyMissing = true;       // first call counts as "something was missing"
+
+async function computeStatus() {
+  if (anyMissing) await refreshPathFromRegistryAsync();
   const result = {};
+  let missing = false;
   for (const [name, finder, args] of [['claude', findClaude, ['--version']], ['codex', findCodex, ['--version']], ['gemini', findGemini, ['--version']]]) {
-    const ov = statusOverride(name);
-    if (ov) { result[name] = ov; continue; }
     const p = finder();
-    if (!p) { result[name] = { installed: false }; continue; }
+    if (!p) { result[name] = { installed: false }; missing = true; continue; }
     try {
       const { out } = await run(p, args, { timeoutMs: 20000 });
       result[name] = { installed: true, version: out.trim().split('\n')[0] };
@@ -370,6 +388,23 @@ export async function status() {
         : { installed: true, version: 'unknown', error: String(e.message).slice(0, 200) };
     }
   }
+  anyMissing = missing;
+  return result;
+}
+
+// Cached for 3 s; concurrent callers share one in-flight computation so polling cannot pile up processes.
+function cachedStatus() {
+  if (statusCache && Date.now() - statusCache.at < 3000) return Promise.resolve(statusCache.value);
+  if (statusInFlight) return statusInFlight;
+  statusInFlight = computeStatus().then(v => { statusCache = { at: Date.now(), value: v }; return v; })
+    .finally(() => { statusInFlight = null; });
+  return statusInFlight;
+}
+
+export async function status() {
+  const base = await cachedStatus();
+  const result = {};
+  for (const name of Object.keys(base)) result[name] = statusOverride(name) || base[name]; // test overrides are applied live, never cached
   return result;
 }
 
@@ -407,7 +442,7 @@ function noteClaudeUsage(info) {
 }
 
 async function claudeUsage() {
-  const cmd = findClaude();
+  const cmd = await findWithRefresh(findClaude);
   if (!cmd) throw new Error('Claude Code not installed');
   // smallest possible request, just to read the usage meters
   await run(cmd, ['-p', '--output-format', 'stream-json', '--verbose', '--model', 'haiku', '--tools', '', '--no-session-persistence'], {
@@ -417,9 +452,9 @@ async function claudeUsage() {
   return usageCache.claude;
 }
 
-function codexUsage() {
-  const cmd = findCodex();
-  if (!cmd) return Promise.reject(new Error('Codex not installed'));
+async function codexUsage() {
+  const cmd = await findWithRefresh(findCodex);
+  if (!cmd) throw new Error('Codex not installed');
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, ['app-server'], { env: subscriptionEnv(), windowsHide: true });
     let buf = '';
