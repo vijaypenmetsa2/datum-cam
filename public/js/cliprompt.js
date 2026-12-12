@@ -3,7 +3,7 @@ import { signinCli } from './ai.js';
 
 const TOOLS = {
   claude: { name: 'Claude Code', sub: 'uses your Claude subscription', cmd: 'irm https://claude.ai/install.ps1 | iex', page: 'https://code.claude.com/docs/en/setup', login: 'claude' },
-  codex: { name: 'Codex', sub: 'uses your ChatGPT subscription', cmd: 'irm https://chatgpt.com/codex/install.ps1 | iex', page: 'https://github.com/openai/codex', login: 'codex login' },
+  codex: { name: 'Codex', sub: 'uses your ChatGPT subscription', cmd: 'powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"', page: 'https://github.com/openai/codex', login: 'codex login' },
   gemini: { name: 'Antigravity CLI', sub: 'uses your Google AI subscription (Gemini)', cmd: 'irm https://antigravity.google/cli/install.ps1 | iex', page: 'https://antigravity.google/docs/cli/install', login: 'agy' },
 };
 const OFF_KEY = 'datum.cliPrompt.off';
