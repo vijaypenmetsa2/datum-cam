@@ -26,7 +26,7 @@
 - **A real engine underneath.** Every path is computed by a deterministic geometry engine and clamped to your machine's limits. Every clamp is reported.
 - **Everything stays editable.** Operations have Tool, Geometry, Heights, Passes and Linking tabs, and edits regenerate the path live.
 - **Simulate before you cut.** Material-removal simulation with gouge, clamp and holder-collision checks.
-- **No API costs.** The AI runs through the Claude Code and Codex CLIs using the subscriptions you already have.
+- **No API costs.** The AI runs through the Claude Code, Codex and Antigravity CLIs using the subscriptions you already have.
 
 ## Contents
 
@@ -60,8 +60,24 @@ Install and sign in to at least one of these CLIs. Datum CAM uses your subscript
 |---|---|---|
 | Claude | [Claude Code](https://claude.com/claude-code) (`claude -p`) | Claude Pro / Max subscription |
 | ChatGPT | [Codex CLI](https://github.com/openai/codex) (`codex exec`) | ChatGPT Plus / Pro subscription |
+| Gemini | [Antigravity CLI](https://antigravity.google/docs/cli/install) (`agy -p`) | Google AI subscription (Google account) |
 
-The server removes `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` from the CLIs' environment, so they can never fall back to API billing.
+The Gemini models are the ones Antigravity offers, for example Gemini 4 Hydrogen in Low, Medium, High and XHigh.
+
+The server removes `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY` and similar key variables from the CLIs' environment, so they can never fall back to API billing.
+
+If a CLI is not installed, a small card appears under the Claude, ChatGPT and Gemini buttons. It shows the official one-line install command for each tool, with a **Copy** button. Run the command in PowerShell. The card notices when the install finishes and then offers **Sign in**. It closes when you click outside it, and it comes back when you click a provider button whose tool is not installed.
+
+```powershell
+# Claude Code
+irm https://claude.ai/install.ps1 | iex
+
+# Codex
+powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"
+
+# Antigravity CLI
+irm https://antigravity.google/cli/install.ps1 | iex
+```
 
 ## Build from source
 
@@ -71,6 +87,7 @@ Requires Node.js 20 or newer.
 # one-time: sign in to the CLIs you want to use
 claude          # log in with your Claude account, then exit
 codex           # log in with your ChatGPT account, then exit
+agy             # log in with your Google account, then exit
 
 npm install     # also generates the demo part and demo machine in samples/
 npm start       # http://localhost:5173
@@ -97,7 +114,7 @@ The server listens on `127.0.0.1` only and rejects requests from other websites,
 6. **Simulate.** Material-removal simulation with a timeline. Gouges are highlighted in red, and the status bar checks cycle time and machine envelope.
 7. **Post.** GRBL, grblHAL/FluidNC, LinuxCNC, Mach3/4, UCCNC, Fanuc, Haas or Marlin, in mm or inch.
 
-**Projects** are tabs across the top, each with its own part, stock and toolpaths. The machine and tool library are shared. At the top right you can switch between Claude and ChatGPT, pick a model, and see how much of your 5-hour and weekly subscription limits you have used.
+**Projects** are tabs across the top, each with its own part, stock and toolpaths. The machine and tool library are shared. At the top right you can switch between Claude, ChatGPT and Gemini and pick a model. For Claude and ChatGPT you can also see how much of your 5-hour and weekly subscription limits you have used (Antigravity does not report usage).
 
 ## Features
 
@@ -131,6 +148,7 @@ The server listens on `127.0.0.1` only and rejects requests from other websites,
 - **Simulation report** listing gouges, clamp hits and holder rubbing, with "Ask AI to fix" and **Resume from here** restart files.
 - **CAD-style display:** smooth curved walls, sharp flat faces and crisp feature edges. STEP and IGES parts use their real CAD face edges.
 - Light and dark themes, keyboard shortcuts (press <kbd>?</kbd>), and export/import of all projects.
+- **Version number** shown at the bottom of Settings.
 
 ## Toolpath strategies
 
@@ -167,7 +185,7 @@ npm test        # engine, post-processor, linking, gouge and updater tests
 
 | Path | What |
 |---|---|
-| [`server/ai.js`](server/ai.js) | Bridge to the `claude` / `codex` CLIs (subscription auth, images, JSON extraction) |
+| [`server/ai.js`](server/ai.js) | Bridge to the `claude` / `codex` / `agy` CLIs (subscription auth, images, JSON extraction) |
 | [`public/js/cam/`](public/js/cam/) | Toolpath engine: `field.js` geometry kernel, `strategies.js`, `link.js`, `features.js`, `worker.js` |
 | [`public/js/app.js`](public/js/app.js) | UI: browser tree, properties, dialogs, AI flows, simulation |
 | [`public/js/post.js`](public/js/post.js) | G-code post processors |
