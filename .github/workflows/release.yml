@@ -113,10 +113,28 @@ jobs:
             $ports | Select-Object -Unique
           }
 
+          function Show-AppDiagnostics {
+            Write-Host '--- App diagnostics ---'
+            foreach ($p in (Get-AppProcesses)) {
+              try { $p.Refresh() } catch { }
+              Write-Host ("Process Id={0} Name={1} MainWindowTitle='{2}' Responding={3}" -f $p.Id, $p.ProcessName, $p.MainWindowTitle, $p.Responding)
+            }
+            # the app sets userData to "$env:APPDATA\Datum CAM" (see electron/main.js); also try the package-name folder
+            foreach ($log in @("$env:APPDATA\Datum CAM\startup.log", "$env:APPDATA\datum-cam\startup.log")) {
+              if (Test-Path -LiteralPath $log) {
+                Write-Host "--- $log ---"
+                Get-Content -LiteralPath $log | ForEach-Object { Write-Host $_ }
+              } else {
+                Write-Host "(no startup log at $log)"
+              }
+            }
+            Write-Host '--- end diagnostics ---'
+          }
+
           function Test-AppServer([int]$TimeoutSec = 60) {
             $deadline = (Get-Date).AddSeconds($TimeoutSec)
             do {
-              if ((Get-AppProcesses).Count -eq 0) { throw 'App process exited before the server answered.' }
+              if ((Get-AppProcesses).Count -eq 0) { Show-AppDiagnostics; throw 'App process exited before the server answered.' }
               $found = @(Get-AppPorts)
               if ($found.Count -gt 0) { Write-Host "Checking ports: $($found -join ', ')" } else { Write-Host 'No listening ports yet' }
               foreach ($port in $found) {
@@ -127,6 +145,7 @@ jobs:
               }
               Start-Sleep -Seconds 2
             } while ((Get-Date) -lt $deadline)
+            Show-AppDiagnostics
             throw "Server did not answer HTTP 200 within $TimeoutSec s."
           }
 
