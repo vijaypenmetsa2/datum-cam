@@ -5,7 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { ask, status, extractJson, usage, findClaude, findCodex } from './ai.js';
-import { startInstall, installState, startSignin } from './cliinstall.js';
+import { markFakeInstalled, startSignin } from './cliinstall.js';
 import ncsender from './ncsender.js';
 import { updateRouter } from './update.js';
 
@@ -39,11 +39,13 @@ app.get('/api/ai/status', async (_req, res) => {
 
 app.get('/api/version', (_req, res) => res.json({ version: pkgVersion }));
 
-app.post('/api/ai/install', (req, res) => {
-  const r = startInstall(req.body?.provider);
-  res.status(r.status).json(r.body);
-});
-app.get('/api/ai/install/state', (req, res) => res.json(installState(String(req.query.provider || ''))));
+// Test-only: lets UI tests simulate the user finishing an install. Not registered in normal runs.
+if (process.env.DATUM_PRETEND_MISSING) {
+  app.post('/api/ai/_pretend-installed', (req, res) => {
+    if (!markFakeInstalled(req.body?.provider)) return res.status(400).json({ ok: false, error: 'Unknown provider' });
+    res.json({ ok: true });
+  });
+}
 app.post('/api/ai/signin', (req, res) => {
   const provider = req.body?.provider;
   const r = startSignin(provider, provider === 'codex' ? findCodex() : provider === 'claude' ? findClaude() : null);
